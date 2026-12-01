@@ -10,12 +10,13 @@ Key fixes over V3:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -44,6 +45,7 @@ class Checkpoint:
     resume_full: str               # ~600 tokens — deep resume
     model: str = ""
     next_action: str = ""
+    graph_state_hash: str = ""
 
     @property
     def resume_tokens(self) -> int:
@@ -97,6 +99,23 @@ class CheckpointManager:
         self._prev_snapshots.move_to_end(session_id)
         while len(self._prev_snapshots) > self._MAX_PREV_SNAPSHOTS:
             self._prev_snapshots.popitem(last=False)
+
+    @staticmethod
+    def graph_state_hash(graph: GraphMemory) -> str:
+        """Identity of the graph state represented by a checkpoint."""
+        from tokenmizer.graph_memory.persistence import _serialize_state
+
+        nodes, edges = _serialize_state(graph)
+        state = {
+            "nodes": nodes,
+            "edges": edges,
+            "transitions": sorted(
+                json.dumps(asdict(transition), sort_keys=True, default=str)
+                for transition in graph._transitions
+            ),
+        }
+        payload = json.dumps(state, sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _safe_init_db(self) -> None:
         """Initialize DB, quarantining a corrupt file if necessary.
@@ -222,6 +241,7 @@ class CheckpointManager:
             resume_full=resume_full,
             model=model,
             next_action=next_action,
+            graph_state_hash=self.graph_state_hash(graph),
         )
 
         self._save(ckpt)
@@ -442,6 +462,7 @@ class CheckpointManager:
                             "resume_full": ckpt.resume_full,
                             "model": ckpt.model,
                             "next_action": ckpt.next_action,
+                            "graph_state_hash": ckpt.graph_state_hash,
                         }),
                     ),
                 )
@@ -535,4 +556,5 @@ class CheckpointManager:
             resume_full=data.get("resume_full", ""),
             model=data.get("model", ""),
             next_action=data.get("next_action", ""),
+            graph_state_hash=data.get("graph_state_hash", ""),
         )

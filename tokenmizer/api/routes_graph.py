@@ -734,7 +734,6 @@ async def get_resume(session_id: str, level: str = "standard"):
         ckpt = app_module._checkpoint_mgr.get_latest(session_id)
         async with _locked_graph(session_id) as graph:
             live_nodes = [n for n in graph._nodes.values() if not n._evicted]
-            graph_updated_at = max((n.updated_at for n in live_nodes), default=0.0)
 
             if not ckpt and not live_nodes:
                 raise HTTPException(
@@ -743,9 +742,14 @@ async def get_resume(session_id: str, level: str = "standard"):
                            "empty — nothing has been recorded under this session_id yet.",
                 )
 
-            # Prefer the graph whenever it is newer than the snapshot. A one
-            # second grace absorbs the extraction the checkpoint itself ran.
-            use_live = live_nodes and (ckpt is None or graph_updated_at > ckpt.created_at + 1.0)
+            # Compare state rather than timestamps: a real update can occur
+            # within the same second as checkpoint creation. Older checkpoints
+            # have no state identity, so prefer their live graph when available.
+            use_live = live_nodes and (
+                ckpt is None
+                or not ckpt.graph_state_hash
+                or app_module._checkpoint_mgr.graph_state_hash(graph) != ckpt.graph_state_hash
+            )
             if use_live:
                 text = _live_resume(graph, level, ckpt.next_action if ckpt else "")
                 source = "live_graph"
