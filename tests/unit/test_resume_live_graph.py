@@ -11,6 +11,8 @@ returned a snapshot missing every decision made since.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -101,3 +103,74 @@ def test_graph_updated_after_checkpoint_wins_but_keeps_the_continue_hint(client)
     assert body["checkpoint_id"] == ckpt.checkpoint_id
     assert "Stripe" in body["resume_context"], "the decision made after the checkpoint is missing"
     assert "refund endpoint" in body["resume_context"], "the checkpoint's continue hint was dropped"
+
+
+@pytest.mark.parametrize("reload_graph", [False, True])
+def test_graph_update_within_checkpoint_grace_is_not_lost(client, reload_graph):
+    c, storage = client
+    session_id = f"ckpt-same-second-{reload_graph}"
+    graph = _seed(session_id, storage)
+    checkpoint = app_module._checkpoint_mgr.create(
+        session_id=session_id, messages=[], graph=graph, context_pct=0.5,
+        trigger="manual")
+    graph.add_node(NodeType.DECISION, "Use Redis for cache", NodeStatus.COMPLETED,
+                   importance=0.9)
+    assert graph._persist()
+    updated_at = max(node.updated_at for node in graph._nodes.values())
+    conn = app_module._checkpoint_mgr._db_connect()
+    try:
+        conn.execute("UPDATE checkpoints SET created_at=? WHERE checkpoint_id=?",
+                     (updated_at - 0.2, checkpoint.checkpoint_id))
+        conn.commit()
+    finally:
+        conn.close()
+    if reload_graph:
+        app_module._graph_cache.clear()
+
+    response = c.get(f"/api/resume/{session_id}")
+    assert response.status_code == 200, response.text
+    assert response.json()["source"] == "live_graph"
+    assert "Redis" in response.json()["resume_context"]
+
+
+def test_unchanged_graph_after_reload_keeps_checkpoint(client):
+    c, storage = client
+    graph = _seed("ckpt-reload-unchanged", storage)
+    checkpoint = app_module._checkpoint_mgr.create(
+        session_id=graph.session_id, messages=[], graph=graph,
+        context_pct=0.5, trigger="manual")
+    assert graph._persist()
+    app_module._graph_cache.clear()
+
+    response = c.get(f"/api/resume/{graph.session_id}")
+    assert response.status_code == 200, response.text
+    assert response.json()["source"] == "checkpoint"
+    assert response.json()["resume_context"] == checkpoint.resume_standard
+
+
+def test_checkpoint_without_state_identity_uses_live_graph(client):
+    c, storage = client
+    graph = _seed("ckpt-legacy-state", storage)
+    checkpoint = app_module._checkpoint_mgr.create(
+        session_id=graph.session_id, messages=[], graph=graph,
+        context_pct=0.5, trigger="manual")
+    conn = app_module._checkpoint_mgr._db_connect()
+    try:
+        row = conn.execute("SELECT data_json FROM checkpoints WHERE checkpoint_id=?",
+                           (checkpoint.checkpoint_id,)).fetchone()
+        data = json.loads(row[0])
+        del data["graph_state_hash"]
+        conn.execute("UPDATE checkpoints SET data_json=? WHERE checkpoint_id=?",
+                     (json.dumps(data), checkpoint.checkpoint_id))
+        conn.commit()
+    finally:
+        conn.close()
+    graph.add_node(NodeType.DECISION, "Use Redis for cache", NodeStatus.COMPLETED,
+                   importance=0.9)
+    assert graph._persist()
+    app_module._graph_cache.clear()
+
+    response = c.get(f"/api/resume/{graph.session_id}")
+    assert response.status_code == 200, response.text
+    assert response.json()["source"] == "live_graph"
+    assert "Redis" in response.json()["resume_context"]
