@@ -5,8 +5,9 @@ into it.
 """
 from __future__ import annotations
 
+import time
 import uuid
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -58,14 +59,21 @@ def test_only_the_owner_may_delete(client, monkeypatch):
     assert app_module._ownership.owner_of(sid) == "k_someone_else"
 
 
-def test_a_graph_object_older_than_the_delete_cannot_write_it_back(tmp_path):
+def test_a_graph_object_older_than_the_delete_cannot_write_it_back(tmp_path, monkeypatch):
     """A background extraction captures the graph and waits for the session
     lock; if the delete wins the lock, the extraction then persisted the
     session straight back. Objects created before the delete are orphans."""
+    from tokenmizer.graph_memory import graph as graph_module
+    from tokenmizer.graph_memory import persistence
     from tokenmizer.graph_memory.graph import GraphMemory
     from tokenmizer.graph_memory.persistence import delete_session_rows
     from tokenmizer.graph_memory.types import NodeType
 
+    # A fresh graph and a deletion can share one monotonic clock tick.
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 1.0
+    monkeypatch.setattr(graph_module, "time", clock)
+    monkeypatch.setattr(persistence, "time", clock)
     sid = f"orphan-{uuid.uuid4().hex[:8]}"
     g = GraphMemory(sid, storage_dir=str(tmp_path))
     g.add_node(NodeType.DECISION, "Use PostgreSQL for storage")
@@ -79,7 +87,9 @@ def test_a_graph_object_older_than_the_delete_cannot_write_it_back(tmp_path):
     fresh = GraphMemory(sid, storage_dir=str(tmp_path))      # the id reused afterwards
     fresh.add_node(NodeType.DECISION, "Use SQLite for tests")
     assert fresh._persist()
-    assert len(GraphMemory(sid, storage_dir=str(tmp_path))._nodes) == 1
+    g._persist()  # The old instance still cannot write after the ID is reused.
+    reloaded = GraphMemory(sid, storage_dir=str(tmp_path))
+    assert {node.label for node in reloaded._nodes.values()} == {"Use SQLite for tests"}
 
 
 def test_cached_answers_of_the_session_are_dropped(client):
