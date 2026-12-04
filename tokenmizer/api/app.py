@@ -920,12 +920,15 @@ app.add_middleware(
     cors_origins=lambda: settings.cors_origins,
     max_body_bytes=settings.security.max_request_bytes,
 )
+CHECKPOINT_READ_STATUS_HEADER = "X-TokenMizer-Checkpoint-Read-Status"
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,  # defaults: localhost:3000, localhost:8000
     allow_credentials=True,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Session-ID", "X-API-Key"],
+    expose_headers=[CHECKPOINT_READ_STATUS_HEADER],
 )
 
 

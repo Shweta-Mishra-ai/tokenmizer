@@ -12,6 +12,7 @@ returned a snapshot missing every decision made since.
 from __future__ import annotations
 
 import json
+import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
@@ -68,6 +69,43 @@ def test_no_checkpoint_and_empty_graph_is_still_a_404(client):
     r = c.get("/api/resume/never-seen")
     assert r.status_code == 404
     assert "No checkpoint found" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("has_graph", [False, True])
+def test_resume_marks_a_failed_checkpoint_read_and_recovers(client, monkeypatch, has_graph):
+    c, storage = client
+    session = "resume-read"
+    path = f"/api/resume/{session}"
+    graph = _seed(session, storage) if has_graph else GraphMemory(session, storage_dir=str(storage))
+    manager = app_module._checkpoint_mgr
+    status_header = "X-TokenMizer-Checkpoint-Read-Status"
+    empty = c.get(path)
+    assert empty.status_code == (200 if has_graph else 404)
+    assert status_header not in empty.headers
+
+    checkpoint = manager.create(
+        session_id=session, messages=[], graph=graph, context_pct=0.5, trigger="manual")
+
+    def fail_read():
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(manager, "_db_connect", fail_read)
+        failed = c.get(path)
+        assert manager.get_latest(session) is None
+    assert failed.status_code == (200 if has_graph else 503)
+    assert failed.headers[status_header] == "unavailable"
+    assert failed.headers["Cache-Control"] == "no-store"
+    if has_graph:
+        assert failed.json()["source"] == "live_graph"
+        assert "PostgreSQL" in failed.json()["resume_context"]
+    else:
+        assert failed.json()["detail"] == "Checkpoint history is temporarily unavailable."
+
+    restored = c.get(path)
+    assert restored.status_code == 200
+    assert restored.json()["checkpoint_id"] == checkpoint.checkpoint_id
+    assert status_header not in restored.headers
 
 
 def test_checkpoint_newer_than_graph_is_served_as_is(client):

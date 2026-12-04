@@ -26,6 +26,10 @@ class CheckpointPersistError(StorageError):
     path, so a swallowed instance of this error means data loss."""
 
 
+class CheckpointReadError(StorageError):
+    """A checkpoint read failed before it could establish what is saved."""
+
+
 # There is deliberately no GraphPersistError. A graph write that fails
 # does NOT raise: persistence.py sets _persistence_broken, surfaces it
 # through /health and /api/stats, and the turn continues — the caller came
