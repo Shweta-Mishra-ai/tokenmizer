@@ -269,17 +269,18 @@ def init_db(graph: GraphMemory) -> None:
         conn.close()
 
 
-# session_id -> monotonic time it was deleted in this process. A graph
-# object created before that time is an orphan of the deleted session (a
-# background extraction captured it, or it was evicted and is still held)
-# and must not write the session back; one created after it is a new
-# session that happens to reuse the id.
-_DELETED_AT: dict[str, float] = {}
+# Each deletion changes the session's marker in this process. A graph
+# holds the marker from when it was created, so deletion invalidates older
+# instances even when a new instance is created on the same clock tick.
+_DELETION_MARKERS: dict[str, object] = {}
+
+
+def session_deletion_marker(session_id: str) -> object | None:
+    return _DELETION_MARKERS.get(session_id)
 
 
 def _orphaned(graph: GraphMemory) -> bool:
-    t = _DELETED_AT.get(graph.session_id)
-    return t is not None and getattr(graph, "_created_at", 0.0) <= t
+    return graph._deletion_marker is not session_deletion_marker(graph.session_id)
 
 
 def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
@@ -389,7 +390,7 @@ def delete_session_rows(storage_dir, session_id: str) -> int:
     cross-process lock as a write so it cannot interleave with one."""
     from pathlib import Path
     db = Path(storage_dir) / "graph_memory.db"
-    _DELETED_AT[session_id] = time.monotonic()
+    _DELETION_MARKERS[session_id] = object()
     if not db.exists():
         return 0
     with session_lock(db.parent, session_id):
