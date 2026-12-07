@@ -21,7 +21,10 @@ import logging
 import sqlite3
 import time
 from dataclasses import asdict, fields
+from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 from tokenmizer.graph_memory.filelock import LockUnavailable, session_lock
 from tokenmizer.graph_memory.types import (
@@ -269,18 +272,36 @@ def init_db(graph: GraphMemory) -> None:
         conn.close()
 
 
-# Each deletion changes the session's marker in this process. A graph
-# holds the marker from when it was created, so deletion invalidates older
-# instances even when a new instance is created on the same clock tick.
-_DELETION_MARKERS: dict[str, object] = {}
+class _SessionMarker:
+    def __init__(self) -> None:
+        self.deleted = False
 
 
-def session_deletion_marker(session_id: str) -> object | None:
-    return _DELETION_MARKERS.get(session_id)
+# Live graphs hold the marker. The registry can discard it once those
+# graphs are gone, or immediately on deletion after invalidating it.
+_SESSION_MARKERS: WeakValueDictionary[tuple[Path, str], _SessionMarker] = WeakValueDictionary()
+_SESSION_MARKERS_LOCK = Lock()
+
+
+def session_deletion_marker(db_path: Path, session_id: str) -> _SessionMarker:
+    key = db_path.resolve(), session_id
+    with _SESSION_MARKERS_LOCK:
+        marker = _SESSION_MARKERS.get(key)
+        if marker is None:
+            marker = _SessionMarker()
+            _SESSION_MARKERS[key] = marker
+        return marker
+
+
+def _invalidate_session_marker(key: tuple[Path, str]) -> None:
+    with _SESSION_MARKERS_LOCK:
+        marker = _SESSION_MARKERS.pop(key, None)
+        if marker is not None:
+            marker.deleted = True
 
 
 def _orphaned(graph: GraphMemory) -> bool:
-    return graph._deletion_marker is not session_deletion_marker(graph.session_id)
+    return graph._deletion_marker.deleted
 
 
 def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
@@ -383,18 +404,16 @@ def restore_pruned(graph: GraphMemory, node_id: str) -> bool:
 
 
 def delete_session_rows(storage_dir, session_id: str) -> int:
-    """Delete every graph row of one session. Returns nodes deleted.
-
-    Marks the session deleted first (see _orphaned), so a graph object that
-    predates this cannot write it back, and runs under the same
-    cross-process lock as a write so it cannot interleave with one."""
-    from pathlib import Path
+    """Delete the session and invalidate existing graphs after the deletion succeeds."""
     db = Path(storage_dir) / "graph_memory.db"
-    _DELETION_MARKERS[session_id] = object()
+    key = db.resolve(), session_id
     if not db.exists():
+        _invalidate_session_marker(key)
         return 0
     with session_lock(db.parent, session_id):
-        return _delete_rows(db, session_id)
+        deleted = _delete_rows(db, session_id)
+        _invalidate_session_marker(key)
+        return deleted
 
 
 def _delete_rows(db, session_id: str) -> int:
@@ -613,6 +632,8 @@ def persist(graph: GraphMemory, force: bool = False) -> bool:
     try:
         with session_lock(graph._db_path.parent, graph.session_id,
                           timeout=LOCK_TIMEOUT_SECONDS) as locked:
+            if _orphaned(graph):
+                return True  # Deletion may have finished while this write waited.
             # Serialise INSIDE the lock and AFTER reconciliation:
             # reconciliation can drop nodes this instance was holding
             # stale, and serialising beforehand would write them back.

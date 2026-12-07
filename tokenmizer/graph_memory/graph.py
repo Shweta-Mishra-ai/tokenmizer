@@ -404,8 +404,8 @@ class GraphMemory:
         self._migrated_from_blob = False
         from tokenmizer.graph_memory.persistence import session_deletion_marker
 
-        self._deletion_marker = session_deletion_marker(session_id)
         self._db_path = Path(storage_dir) / "graph_memory.db"
+        self._deletion_marker = session_deletion_marker(self._db_path, session_id)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._safe_init_db()
         self._load()

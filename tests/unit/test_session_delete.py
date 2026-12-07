@@ -5,8 +5,11 @@ into it.
 """
 from __future__ import annotations
 
+import gc
+import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -79,6 +82,7 @@ def test_a_graph_object_older_than_the_delete_cannot_write_it_back(tmp_path, mon
     g.add_node(NodeType.DECISION, "Use PostgreSQL for storage")
     assert g._persist()
     delete_session_rows(str(tmp_path), sid)
+    assert (g._db_path.resolve(), sid) not in persistence._SESSION_MARKERS
 
     g.add_node(NodeType.DECISION, "Use Redis for caching")   # late background write
     g._persist()
@@ -98,3 +102,63 @@ def test_cached_answers_of_the_session_are_dropped(client):
     cache.set("what is our db", "PostgreSQL", input_tokens=1, output_tokens=1, session_id=sid)
     assert client.delete(f"/api/session/{sid}").json()["deleted"]["cache_entries"] >= 1
     assert not any(e.scope == sid for e in cache._exact.values())
+
+
+def test_failed_delete_keeps_the_current_graph_writable(tmp_path, monkeypatch):
+    from tokenmizer.graph_memory import persistence
+    from tokenmizer.graph_memory.graph import GraphMemory, NodeType
+
+    graph = GraphMemory("failed-delete", storage_dir=str(tmp_path))
+    graph.add_node(NodeType.FILE, "original.py")
+    assert graph._persist()
+
+    def fail_to_delete(db, session_id):
+        raise sqlite3.OperationalError("forced deletion failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(persistence, "_delete_rows", fail_to_delete)
+        with pytest.raises(sqlite3.OperationalError):
+            persistence.delete_session_rows(tmp_path, graph.session_id)
+
+    graph.add_node(NodeType.FILE, "second.py")
+    assert graph._persist()
+    reloaded = GraphMemory(graph.session_id, storage_dir=str(tmp_path))
+    assert {node.label for node in reloaded._nodes.values()} == {"original.py", "second.py"}
+
+
+def test_write_waiting_for_the_lock_cannot_revive_a_deleted_session(tmp_path, monkeypatch):
+    from tokenmizer.graph_memory import persistence
+    from tokenmizer.graph_memory.graph import GraphMemory, NodeType
+
+    graph = GraphMemory("delete-before-write", storage_dir=str(tmp_path))
+    graph.add_node(NodeType.FILE, "original.py")
+    assert graph._persist()
+    graph.add_node(NodeType.FILE, "late.py")
+    real_lock = persistence.session_lock
+
+    @contextmanager
+    def lock_after_delete(storage_dir, session_id, **kwargs):
+        # Complete the intervening delete before granting the waiting writer its lock.
+        with monkeypatch.context() as m:
+            m.setattr(persistence, "session_lock", real_lock)
+            assert persistence.delete_session_rows(tmp_path, session_id) == 1
+        with real_lock(storage_dir, session_id, **kwargs) as locked:
+            yield locked
+
+    with monkeypatch.context() as m:
+        m.setattr(persistence, "session_lock", lock_after_delete)
+        assert graph._persist()
+    assert not GraphMemory(graph.session_id, storage_dir=str(tmp_path))._nodes
+
+
+
+def test_session_marker_is_reclaimed_after_the_last_graph_is_gone(tmp_path):
+    from tokenmizer.graph_memory import persistence
+    from tokenmizer.graph_memory.graph import GraphMemory
+
+    graph = GraphMemory("last-live-graph", storage_dir=str(tmp_path))
+    key = graph._db_path.resolve(), graph.session_id
+    assert persistence._SESSION_MARKERS[key] is graph._deletion_marker
+    del graph
+    gc.collect()
+    assert key not in persistence._SESSION_MARKERS
