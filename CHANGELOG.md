@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### The output instruction waits for windowing's first cut
+
+`terse_output.wait_for_windowing` (default `true`): the brevity instruction
+is left out until windowing first trims the session's history. Before that
+cut the proxy saves nothing on input, so its ~26 tokens per request were
+pure overhead. `python -m benchmarks.savings.runner`, against a client
+caching its own history: 30 turns 1.1% more → **0.0%**, 40 turns 2.5% more
+→ **0.0%**, 50 turns 1.6% more → **1.7% less**, 70 turns 5.0% more → 1.4%
+more (the first windowing cut, recovered by 80 turns), 150 turns 20% →
+**21% less**, 300 turns 51% less (unchanged). Requests windowing never
+trims (no session id, `memory.enabled: false`) never get the instruction.
+Set it to `false` for the previous size-only behaviour.
+
 ### Security
 
 Reproduced against the default (keyless, localhost) setup, then fixed:

@@ -441,9 +441,9 @@ benchmarks.savings.runner` replays a conversation through the real proxy
 against a stand-in that applies Anthropic's documented prompt-caching
 rules. Against a client sending its history with no caching, input cost
 is **64% lower at 40 turns, 90% at 150 and 95% at 300**; against a client
-that already caches its own history, 2.5% higher at 40 turns, **20% lower
-at 150 and 51% lower at 300**. A ten-turn session goes upstream exactly as
-the client sent it.
+that already caches its own history, the same at 40 turns, **21% lower
+at 150 and 51% lower at 300**. Until windowing first trims the history,
+every request goes upstream exactly as the client sent it.
 Details and caveats in [Benchmarks](https://github.com/Shweta-Mishra-ai/tokenmizer/blob/main/docs/benchmarks.md).
 
 **Agent sessions are measured separately**, because tool output, not prose,

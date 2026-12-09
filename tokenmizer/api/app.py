@@ -1119,12 +1119,25 @@ def _terse_placement(session_id: str | None, qualifies: bool) -> str | None:
     return None if mode == "off" else mode
 
 
+def _windowing_cuts(messages: list[dict], session_id: str | None, model: str) -> bool:
+    """True when this request's history will be trimmed by windowing: the
+    same test _window_messages applies, on the same messages, so the
+    output instruction joins exactly when the proxy starts saving input.
+    Windowing only runs for a session with memory on; anything else is
+    never trimmed."""
+    if (session_id is None or not settings.memory.enabled
+            or not settings.graph_checkpoint.enabled):
+        return False
+    return needs_windowing(messages, settings.memory.max_tokens_before_summary, model)
+
+
 def _apply_compression_layers(
     messages: list[dict],
     settings,
     savings: dict,
     max_tokens: int = 4096,
     session_id: str | None = None,
+    model: str = "gpt-4o",
 ) -> list[dict]:
     """
     Layer 0-2: file intelligence, compression, terse injection.
@@ -1171,7 +1184,9 @@ def _apply_compression_layers(
         settings.terse_output.enabled
         and max_tokens >= settings.terse_output.min_max_tokens
         and (settings.terse_output.min_conversation_tokens <= 0
-             or count_messages_tokens(messages) >= settings.terse_output.min_conversation_tokens))
+             or count_messages_tokens(messages) >= settings.terse_output.min_conversation_tokens)
+        and (not settings.terse_output.wait_for_windowing
+             or _windowing_cuts(messages, session_id, model)))
     placement = _terse_placement(session_id, qualifies) if settings.terse_output.enabled else None
     if placement == "tail":
         # Only after a trailing user turn; anywhere else (a tool result
@@ -1950,7 +1965,8 @@ async def chat_completions(req: ChatRequest, request: Request):
 
     # Layer 0-2: file intelligence, compression, terse injection
     messages = _apply_compression_layers(messages, settings, savings,
-                                         max_tokens=_max_tokens(req), session_id=session_id)
+                                         max_tokens=_max_tokens(req), session_id=session_id,
+                                         model=model)
 
     orig_input_tokens = count_messages_tokens(raw_messages, model)
 
