@@ -335,9 +335,10 @@ class SmartMessageWindow:
 
         A cut makes the provider write the new request prefix at 1.25x
         instead of reading the history it already holds at 0.1x. Cutting a
-        history of H tokens down to W saves 0.1 * (H - W) on each later
-        request, so the rewrite is repaid after 12.5 * W / (H - W) of
-        them. Cutting a 5,000-token history to 3,800 needed some fifty
+        history of H tokens down to W costs 1.25 * W on the cutting request
+        where keeping it would have read 0.1 * H, and saves 0.1 * (H - W) on
+        each later one; over n requests the cut is cheaper once
+        n > 11.5 * W / (H - W). Cutting a 5,000-token history to 3,800 needed some fifty
         requests, and on replayed agent sessions that end after ten the
         proxy cost a third more than the client caching on its own. A cut
         is made once H is at least `payback_ratio` (default 4) times W:
