@@ -31,6 +31,7 @@ def client(monkeypatch):
     monkeypatch.setattr(app_module.settings.terse_output, "wait_for_windowing", True)
     monkeypatch.setattr(app_module.settings.terse_output, "min_conversation_tokens", 0)
     monkeypatch.setattr(app_module.settings.memory, "max_tokens_before_summary", 600)
+    monkeypatch.setattr(app_module._smart_window, "token_budget", 600)
     with TestClient(app_module.app) as c:
         yield c, fake
 
@@ -60,13 +61,32 @@ def test_nothing_is_added_before_the_first_cut(client):
     assert [m["content"] for m in got] == [m["content"] for m in sent]
 
 
-def test_the_instruction_joins_once_windowing_cuts(client):
+def test_the_instruction_joins_once_windowing_cuts(client, monkeypatch):
+    """It joins on the request after the first cut (the cut is made after
+    the instruction is decided), and not before any cut."""
     c, fake = client
+    monkeypatch.setattr(app_module._smart_window, "payback_ratio", 0)
+    sid = f"gate-{uuid.uuid4().hex[:8]}"
     r = c.post("/v1/chat/completions", json={
-        "session_id": f"gate-{uuid.uuid4().hex[:8]}", "max_tokens": 1024,
-        "messages": _turns(30)})
+        "session_id": sid, "max_tokens": 1024, "messages": _turns(30)})
     assert r.status_code == 200, r.text
+    assert r.json()["tokenmizer"]["savings"].get("windowing", 0) > 0
+    assert MARKER not in _sent_text(fake)
+    c.post("/v1/chat/completions", json={
+        "session_id": sid, "max_tokens": 1024, "messages": _turns(31)})
     assert MARKER in _sent_text(fake)
+
+
+def test_no_instruction_while_a_cut_would_not_pay_for_itself(client):
+    """Over the windowing budget but not cut (a cut would not repay its
+    cache rewrite): nothing is saved, so nothing is added."""
+    c, fake = client
+    sid = f"gate-{uuid.uuid4().hex[:8]}"
+    for n in (8, 9):
+        r = c.post("/v1/chat/completions", json={
+            "session_id": sid, "max_tokens": 1024, "messages": _turns(n)})
+    assert r.json()["tokenmizer"]["savings"].get("windowing", 0) == 0
+    assert MARKER not in _sent_text(fake)
 
 
 def test_a_request_windowing_cannot_trim_never_gets_it(client):

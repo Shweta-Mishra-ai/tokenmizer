@@ -348,6 +348,8 @@ def _proxy_trace(requests, model, max_tail=None) -> tuple[list[dict], int]:
     if max_tail is not None:
         A._smart_window.max_tail_tokens = max_tail
     A._smart_window._frozen.clear()
+    A._smart_window._held.clear()
+    A._smart_window._fast.clear()
 
     with TestClient(A.app) as c:
         for req in requests:

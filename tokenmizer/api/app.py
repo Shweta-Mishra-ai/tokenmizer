@@ -1119,16 +1119,33 @@ def _terse_placement(session_id: str | None, qualifies: bool) -> str | None:
     return None if mode == "off" else mode
 
 
+# Sessions whose history windowing has actually cut. Bounded like the other
+# per-session tables.
+_WINDOWED: OrderedDict[str, bool] = OrderedDict()
+_WINDOWED_MAX = 10_000
+
+
+def _mark_windowed(session_id: str) -> None:
+    _WINDOWED[session_id] = True
+    _WINDOWED.move_to_end(session_id)
+    while len(_WINDOWED) > _WINDOWED_MAX:
+        _WINDOWED.popitem(last=False)
+
+
 def _windowing_cuts(messages: list[dict], session_id: str | None, model: str) -> bool:
-    """True when this request's history will be trimmed by windowing: the
-    same test _window_messages applies, on the same messages, so the
-    output instruction joins exactly when the proxy starts saving input.
-    Windowing only runs for a session with memory on; anything else is
-    never trimmed."""
+    """True once windowing has cut this session's history: the output
+    instruction joins when the proxy is saving input, not before.
+
+    Read before this request is windowed, so it lags the first cut by one
+    request. Predicting the cut from the request size alone (the old
+    test) is wrong under prompt caching, where a cut waits until it pays
+    for itself (SmartMessageWindow._worth_cutting): the instruction was
+    added for requests that were never cut. Windowing only runs for a
+    session with memory on; anything else is never cut."""
     if (session_id is None or not settings.memory.enabled
             or not settings.graph_checkpoint.enabled):
         return False
-    return needs_windowing(messages, settings.memory.max_tokens_before_summary, model)
+    return session_id in _WINDOWED
 
 
 def _apply_compression_layers(
@@ -1468,6 +1485,8 @@ async def _update_graph(
     # Keep, verbatim, every turn that is no longer being sent. See
     # graph_memory/archive.py: the graph holds what the extractor has a
     # node for, and this holds everything else.
+    if window_saved > 0:
+        _mark_windowed(session_id)
     archive = _get_archive()
     if archive is not None and window_saved > 0:
         await asyncio.to_thread(archive.add_dropped, session_id, raw_messages, messages)
@@ -2243,6 +2262,7 @@ async def delete_session_data(session_id: str) -> dict:
         _graph_cache.pop(session_id, None)
         _last_auto_checkpoint.pop(session_id, None)
         _TERSE_PLACEMENT.pop(session_id, None)
+        _WINDOWED.pop(session_id, None)
         removed = {"graph": await asyncio.to_thread(
             delete_session_rows, settings.graph_checkpoint.storage_dir, session_id)}
         removed["checkpoints"] = await asyncio.to_thread(_checkpoint_mgr.delete_session, session_id)

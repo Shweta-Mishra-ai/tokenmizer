@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Windowing no longer makes agent sessions dearer under prompt caching
+
+Replayed real SWE-bench agent sessions (tokenmizer-research
+`cost_replay.py`, 40 development-split sessions, 1,296 requests): the proxy
+cost **23.6% more** input than the same client caching its own history.
+Two causes, both in the stable (cache-aware) window:
+
+- An agent that returns tool output as user turns (SWE-agent) has no
+  `tool` messages, so it was windowed like chat: a held cut lasted two or
+  three requests. A cut outgrown within four requests now marks the
+  session fast-growing, and it gets the agent-loop ceiling
+  (`memory.max_tail_tokens`) from then on.
+- A cut was made as soon as the request passed the budget, so a history
+  barely over it was cut, and the 1.25x rewrite of the new prefix took
+  dozens of requests to repay. A cut is now made only when the history is
+  at least four times what it leaves (repaid in about four requests);
+  until then the held cut, or the unchanged request, goes out and is read
+  from cache.
+
+The output instruction's gate now waits for an actual cut, not for the
+request size that used to predict one. Same 40 sessions after: **19.5%
+less** than a self-caching client [13.6, 23.6], 92.5% → 7.5% of sessions
+costing more, and 90.6% → 96.2% of what the agent used next still in the
+request. The bundled chat replay is never above a self-caching client at
+any length (70 turns 1.4% more → 4.1% less).
+
 ### The output instruction waits for windowing's first cut
 
 `terse_output.wait_for_windowing` (default `true`): the brevity instruction

@@ -48,6 +48,7 @@ class SmartMessageWindow:
         graph_context_budget: int = 250,
         max_tail_tokens: int = 0,
         tool_index_tokens: int = 0,
+        payback_ratio: float = 4.0,
     ):
         self.token_budget = token_budget
         self.protect_recent = protect_recent
@@ -64,6 +65,8 @@ class SmartMessageWindow:
         # Budget, in tokens, for the index of paths seen in the tool output
         # that windowing drops. See path_index. 0 leaves it out.
         self.tool_index_tokens = tool_index_tokens
+        # See _worth_cutting. 0 cuts whenever the budget is exceeded.
+        self.payback_ratio = payback_ratio
         # session id -> (messages windowed out, hash of them, bridge message,
         # conversation-level lead-in). Bounded: a proxy serves many sessions
         # and this is only a cost optimisation — a forgotten entry re-cuts,
@@ -75,6 +78,12 @@ class SmartMessageWindow:
         # The table is shared between them; the conversation and the graph
         # are not (a session's own lock serialises those).
         self._frozen_lock = threading.Lock()
+        # session id -> requests the current held cut has served. A cut
+        # that has to be re-made after fewer than _MIN_HELD_REQUESTS marks
+        # the session as fast-growing (see _fast). Same bound and lock as
+        # _frozen.
+        self._held: OrderedDict[str, int] = OrderedDict()
+        self._fast: OrderedDict[str, bool] = OrderedDict()
 
     def apply(
         self,
@@ -103,8 +112,9 @@ class SmartMessageWindow:
         conv_msgs = [m for m in messages if m.get("role") != "system"]
 
         session_id = getattr(graph, "session_id", "") or ""
+        outgrown = None
         if stable and session_id:
-            reused = self._reuse_frozen_cut(
+            reused, outgrown = self._reuse_frozen_cut(
                 session_id, system_msgs, conv_msgs, model)
             if reused is not None:
                 return reused, max(0, current_tokens - count_messages_tokens(reused, model))
@@ -112,7 +122,7 @@ class SmartMessageWindow:
         if len(conv_msgs) <= self.protect_recent:
             return messages, 0  # not enough history to window
 
-        split = self._choose_split(conv_msgs, model)
+        split = self._choose_split(conv_msgs, model, session_id)
         if split is not None and min_request_tokens > 0:
             split = self._respect_floor(conv_msgs, system_msgs, split, model, min_request_tokens)
             if split == 0:
@@ -124,6 +134,15 @@ class SmartMessageWindow:
             # No step to open the window on — nothing safe to window down
             # to. Send the conversation unchanged rather than an empty one;
             # the provider guard would otherwise reject it.
+            return messages, 0
+
+        if stable and not self._worth_cutting(
+                current_tokens, system_msgs, conv_msgs[split:], conv_msgs, session_id, model):
+            # Not yet: keep what the provider has cached. The held cut, if
+            # there is one, is still smaller than the full history.
+            if outgrown is not None:
+                self._count_held(session_id)
+                return outgrown, max(0, current_tokens - count_messages_tokens(outgrown, model))
             return messages, 0
 
         recent = conv_msgs[split:]
@@ -200,8 +219,11 @@ class SmartMessageWindow:
         system_msgs: list[dict],
         conv_msgs: list[dict],
         model: str,
-    ) -> list[dict] | None:
-        """The previous request's cut and bridge, if they still apply.
+    ) -> tuple[list[dict] | None, list[dict] | None]:
+        """The previous request's cut and bridge, if they still apply:
+        (reused, outgrown). `outgrown` is the held cut when only its size
+        ruled it out, for apply() to fall back on when a new cut would not
+        pay for itself (see _worth_cutting).
 
         Sliding the window forward one turn per request replaces the bridge
         and the first verbatim turn every time, so no two requests share a
@@ -219,19 +241,33 @@ class SmartMessageWindow:
         with self._frozen_lock:
             frozen = self._frozen.get(session_id)
         if frozen is None:
-            return None
+            return None, None
         split, digest, bridge_msg, lead = frozen
         if split >= len(conv_msgs) or _digest(conv_msgs[:split]) != digest:
-            return None
+            return None, None
         candidate = system_msgs + [bridge_msg] + [dict(m) for m in lead] + conv_msgs[split:]
         # See _tail_limit: the chat budget in chat, the ceiling in an agent
         # loop.
-        if count_messages_tokens(candidate, model) > self._tail_limit(conv_msgs):
-            return None
+        if count_messages_tokens(candidate, model) > self._tail_limit(conv_msgs, session_id):
+            # Outgrown. A held cut that served only a few requests means
+            # every step adds a large share of the budget (agent output sent
+            # as user turns, pasted logs): from now on this session gets the
+            # agent-loop limit, or every request rewrites the cached prefix.
+            with self._frozen_lock:
+                if self._held.get(session_id, 0) < _MIN_HELD_REQUESTS:
+                    self._fast[session_id] = True
+                    self._fast.move_to_end(session_id)
+                    while len(self._fast) > self._frozen_max:
+                        self._fast.popitem(last=False)
+            return None, candidate
+        self._count_held(session_id)
+        return candidate, None
+
+    def _count_held(self, session_id: str) -> None:
         with self._frozen_lock:
             if session_id in self._frozen:
                 self._frozen.move_to_end(session_id)
-        return candidate
+            self._held[session_id] = self._held.get(session_id, 0) + 1
 
     def _respect_floor(self, conv: list[dict], system_msgs: list[dict], split: int,
                        model: str, floor: int) -> int:
@@ -257,7 +293,8 @@ class SmartMessageWindow:
             split = earlier[-1]
         return split
 
-    def _choose_split(self, conv: list[dict], model: str) -> int | None:
+    def _choose_split(self, conv: list[dict], model: str,
+                      session_id: str = "") -> int | None:
         """Where the verbatim tail begins, or None if there is no safe place.
 
         A tail may only open at the start of a step: a user turn, or an
@@ -278,7 +315,7 @@ class SmartMessageWindow:
         last = starts[-1]
         wanted = len(conv) - self.protect_recent
         split = next((i for i in starts if i >= wanted), last)
-        if self.max_tail_tokens > 0 and any(m.get("role") == "tool" for m in conv):
+        if self._agent_like(conv, session_id):
             # In an agent loop, cut down to half the ceiling, not to just
             # under it and not merely to protect_recent messages. A tail
             # left near the ceiling has no room to grow, so the next step
@@ -291,15 +328,55 @@ class SmartMessageWindow:
                 split = next(i for i in starts if i > split)
         return split
 
-    def _tail_limit(self, conv: list[dict]) -> int:
+    def _worth_cutting(self, current_tokens: int, system_msgs: list[dict],
+                       recent: list[dict], conv: list[dict], session_id: str,
+                       model: str) -> bool:
+        """Whether a cut pays for itself under prompt caching.
+
+        A cut makes the provider write the new request prefix at 1.25x
+        instead of reading the history it already holds at 0.1x. Cutting a
+        history of H tokens down to W saves 0.1 * (H - W) on each later
+        request, so the rewrite is repaid after 12.5 * W / (H - W) of
+        them. Cutting a 5,000-token history to 3,800 needed some fifty
+        requests, and on replayed agent sessions that end after ten the
+        proxy cost a third more than the client caching on its own. A cut
+        is made once H is at least `payback_ratio` (default 4) times W:
+        repaid within about four requests.
+        """
+        bridge = self.graph_context_budget + 20
+        if self._agent_like(conv, session_id):
+            bridge += self.tool_index_tokens
+        after = (count_messages_tokens(system_msgs, model)
+                 + count_messages_tokens(recent, model) + bridge)
+        return current_tokens >= self.payback_ratio * after
+
+    def _agent_like(self, conv: list[dict], session_id: str = "") -> bool:
+        """Whether this session's tail is dominated by large per-step growth.
+
+        Tool results in the conversation say so directly. An agent that
+        returns its tool output as user turns (SWE-agent does) has none,
+        and was windowed like chat: on 1,296 replayed requests of such
+        sessions a held cut lasted two or three requests, each re-cut
+        rewrote the cached prefix, and the proxy cost 17-66% more input
+        than the same client caching its own history. Such a session is
+        recognised by what it does, not by its message roles: see _fast.
+        """
+        if self.max_tail_tokens <= 0:
+            return False
+        if any(m.get("role") == "tool" for m in conv):
+            return True
+        with self._frozen_lock:
+            return bool(session_id) and self._fast.get(session_id, False)
+
+    def _tail_limit(self, conv: list[dict], session_id: str = "") -> int:
         """How large a held cut may grow before it is re-made.
 
         In chat that is the token budget, as it always was. In an agent loop
-        (there are tool results in the conversation) a tail is dominated by
-        tool output and never fits a chat-sized budget, so the ceiling is the
-        limit; holding to the budget would re-cut on every request.
+        a tail is dominated by tool output and never fits a chat-sized
+        budget, so the ceiling is the limit; holding to the budget would
+        re-cut on every request. See _agent_like.
         """
-        if self.max_tail_tokens > 0 and any(m.get("role") == "tool" for m in conv):
+        if self._agent_like(conv, session_id):
             return self.max_tail_tokens
         return self.token_budget
 
@@ -307,9 +384,21 @@ class SmartMessageWindow:
                 bridge_msg: dict, lead: list) -> None:
         with self._frozen_lock:
             self._frozen[session_id] = (split, digest, bridge_msg, lead)
+            self._held[session_id] = 0
+            self._held.move_to_end(session_id)
+            while len(self._held) > self._frozen_max:
+                self._held.popitem(last=False)
             self._frozen.move_to_end(session_id)
             while len(self._frozen) > self._frozen_max:
                 self._frozen.popitem(last=False)
+
+
+# A held cut re-made after serving fewer requests than this marks its
+# session fast-growing (SmartMessageWindow._agent_like). Each re-cut rewrites
+# the cached prefix at 1.25x; held for four requests or more, the rewrite is
+# repaid by the reads it enables.
+_MIN_HELD_REQUESTS = 4
+
 
 
 _PATH_EXTENSIONS = frozenset((

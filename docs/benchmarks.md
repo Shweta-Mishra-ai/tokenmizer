@@ -93,8 +93,8 @@ cache marker, per-model minimum, reads at 0.1x the input price, writes at
 |---:|---:|---:|---:|---:|
 | 10 | 462 | 2,333 | 2,333 | 2,333 (level / level) |
 | 40 | 2,057 | 41,556 | 14,745 | 14,745 (**65% less** / same) |
-| 150 | 7,967 | 596,900 | 77,998 | 61,329 (**90% less** / **21% less**) |
-| 300 | 16,040 | 2,399,067 | 268,767 | 131,059 (**95% less** / **51% less**) |
+| 150 | 7,967 | 596,900 | 77,998 | 61,690 (**90% less** / **21% less**) |
+| 300 | 16,040 | 2,399,067 | 268,767 | 130,075 (**95% less** / **52% less**) |
 
 The two percentages are against the two client columns. Where the saving
 comes from: below about 4,000 tokens of history, prompt caching — the
@@ -113,12 +113,25 @@ the whole history (that alone was +10% at 40 turns). It exists to shorten
 what the model writes back, which this benchmark cannot see.
 
 Every length from 2 to 300 turns, against a self-caching client: 0.0% up
-to 40 turns, then 1.7% less at 50, 3.1% at 60, **1.4% more at 70**, 2.2%
-less at 80 and 7.3% at 100. The 70-turn dip is the first windowing cut,
-not the instruction: the cut rewrites the cached prefix once, and that
-is recovered within a few turns. With the instruction on its size
-threshold alone, the same lengths were 1.1% more at 30, 2.5% at 40, 1.6%
-at 50, 0.7% at 60 and 5.0% at 70.
+to 40 turns, then 1.7% less at 50, 3.1% at 60, 4.1% at 70, 5.5% at 80,
+7.3% at 100, 20.9% at 150, 33.4% at 200 and 51.6% at 300: never more.
+With the instruction on its size threshold alone, the same lengths were
+1.1% more at 30, 2.5% at 40, 1.6% at 50, 0.7% at 60 and 5.0% at 70.
+
+**Real agent traffic.** The chat replay above has ~28-token turns.
+`benchmarks/realworld/cost_replay.py` in tokenmizer-research replays real
+SWE-bench agent sessions (SWE-agent and OpenHands) through the proxy the
+same way. On 40 development-split sessions (1,296 requests) the proxy
+first cost **23.6% more** than a self-caching client: agents that return
+tool output as user turns were windowed like chat and re-cut every two
+or three requests, and a cut was made even when the history was barely
+over budget, so every cut rewrote the cached prefix at 1.25x and was
+never repaid. A held cut outgrown within four requests now gives the
+session the agent-loop ceiling, and under prompt caching a cut is made
+only when the history is at least four times what it leaves
+(`SmartMessageWindow._worth_cutting`). Same sessions after: **19.5% less**
+than a self-caching client [13.6, 23.6], with 96.2% of what the agent used
+next still in the request (90.6% before).
 
 Three things were fixed to get here, each measured with this runner:
 
