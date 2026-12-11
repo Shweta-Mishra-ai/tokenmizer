@@ -274,34 +274,27 @@ def init_db(graph: GraphMemory) -> None:
 
 class _SessionMarker:
     def __init__(self) -> None:
-        self.deleted = False
+        self.generation = 0
+        self.deleted_before = 0
 
 
-# Live graphs hold the marker. The registry can discard it once those
-# graphs are gone, or immediately on deletion after invalidating it.
+# Live graphs hold the marker. The registry drops it when those graphs are gone.
 _SESSION_MARKERS: WeakValueDictionary[tuple[Path, str], _SessionMarker] = WeakValueDictionary()
 _SESSION_MARKERS_LOCK = Lock()
 
 
-def session_deletion_marker(db_path: Path, session_id: str) -> _SessionMarker:
+def session_deletion_marker(db_path: Path, session_id: str) -> tuple[_SessionMarker, int]:
     key = db_path.resolve(), session_id
     with _SESSION_MARKERS_LOCK:
         marker = _SESSION_MARKERS.get(key)
         if marker is None:
             marker = _SessionMarker()
             _SESSION_MARKERS[key] = marker
-        return marker
-
-
-def _invalidate_session_marker(key: tuple[Path, str]) -> None:
-    with _SESSION_MARKERS_LOCK:
-        marker = _SESSION_MARKERS.pop(key, None)
-        if marker is not None:
-            marker.deleted = True
+        return marker, marker.generation
 
 
 def _orphaned(graph: GraphMemory) -> bool:
-    return graph._deletion_marker.deleted
+    return graph._deletion_generation < graph._deletion_marker.deleted_before
 
 
 def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
@@ -407,12 +400,18 @@ def delete_session_rows(storage_dir, session_id: str) -> int:
     """Delete the session and invalidate existing graphs after the deletion succeeds."""
     db = Path(storage_dir) / "graph_memory.db"
     key = db.resolve(), session_id
-    if not db.exists():
-        _invalidate_session_marker(key)
-        return 0
     with session_lock(db.parent, session_id):
-        deleted = _delete_rows(db, session_id)
-        _invalidate_session_marker(key)
+        with _SESSION_MARKERS_LOCK:
+            marker = _SESSION_MARKERS.get(key)
+            if marker is not None:
+                # Graphs opened during the delete belong to the next generation.
+                marker.generation += 1
+                generation = marker.generation
+
+        deleted = _delete_rows(db, session_id) if db.exists() else 0
+        if marker is not None:
+            # Keep both generations writable if deletion raised.
+            marker.deleted_before = generation
         return deleted
 
 

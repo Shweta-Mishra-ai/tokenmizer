@@ -82,7 +82,7 @@ def test_a_graph_object_older_than_the_delete_cannot_write_it_back(tmp_path, mon
     g.add_node(NodeType.DECISION, "Use PostgreSQL for storage")
     assert g._persist()
     delete_session_rows(str(tmp_path), sid)
-    assert (g._db_path.resolve(), sid) not in persistence._SESSION_MARKERS
+    assert persistence._orphaned(g)
 
     g.add_node(NodeType.DECISION, "Use Redis for caching")   # late background write
     g._persist()
@@ -104,6 +104,42 @@ def test_cached_answers_of_the_session_are_dropped(client):
     assert not any(e.scope == sid for e in cache._exact.values())
 
 
+def test_graph_created_during_delete_keeps_its_writes(tmp_path, monkeypatch):
+    from tokenmizer.graph_memory import persistence
+    from tokenmizer.graph_memory.graph import GraphMemory, NodeType
+
+    sid = "recreate-during-delete"
+    old = GraphMemory(sid, storage_dir=str(tmp_path))
+    old.add_node(NodeType.FILE, "original.py")
+    assert old._persist()
+
+    new = None
+    delete_rows = persistence._delete_rows
+
+    def recreate_during_delete(db, session_id):
+        nonlocal new
+        deleted = delete_rows(db, session_id)
+        new = GraphMemory(session_id, storage_dir=str(tmp_path))
+        return deleted
+
+    with monkeypatch.context() as m:
+        m.setattr(persistence, "_delete_rows", recreate_during_delete)
+        assert persistence.delete_session_rows(tmp_path, sid) == 1
+
+    assert new is not None
+    new.add_node(NodeType.FILE, "after_delete.py")
+    assert new._persist()
+    reloaded = GraphMemory(sid, storage_dir=str(tmp_path))
+    assert {node.label for node in reloaded._nodes.values()} == {"after_delete.py"}
+
+    new.add_node(NodeType.FILE, "later.py")
+    assert new._persist()
+    old.add_node(NodeType.FILE, "stale.py")
+    assert old._persist()
+    reloaded = GraphMemory(sid, storage_dir=str(tmp_path))
+    assert {node.label for node in reloaded._nodes.values()} == {"after_delete.py", "later.py"}
+
+
 def test_failed_delete_keeps_the_current_graph_writable(tmp_path, monkeypatch):
     from tokenmizer.graph_memory import persistence
     from tokenmizer.graph_memory.graph import GraphMemory, NodeType
@@ -112,7 +148,11 @@ def test_failed_delete_keeps_the_current_graph_writable(tmp_path, monkeypatch):
     graph.add_node(NodeType.FILE, "original.py")
     assert graph._persist()
 
+    during_delete = None
+
     def fail_to_delete(db, session_id):
+        nonlocal during_delete
+        during_delete = GraphMemory(session_id, storage_dir=str(tmp_path))
         raise sqlite3.OperationalError("forced deletion failure")
 
     with monkeypatch.context() as m:
@@ -120,10 +160,22 @@ def test_failed_delete_keeps_the_current_graph_writable(tmp_path, monkeypatch):
         with pytest.raises(sqlite3.OperationalError):
             persistence.delete_session_rows(tmp_path, graph.session_id)
 
+    assert during_delete is not None
     graph.add_node(NodeType.FILE, "second.py")
     assert graph._persist()
+    during_delete.add_node(NodeType.FILE, "third.py")
+    assert during_delete._persist()
     reloaded = GraphMemory(graph.session_id, storage_dir=str(tmp_path))
-    assert {node.label for node in reloaded._nodes.values()} == {"original.py", "second.py"}
+    assert {node.label for node in reloaded._nodes.values()} == {
+        "original.py", "second.py", "third.py"
+    }
+
+    # A successful retry invalidates graphs from both earlier generations.
+    assert persistence.delete_session_rows(tmp_path, graph.session_id) == 3
+    for stale in (graph, during_delete):
+        stale.add_node(NodeType.FILE, "stale.py")
+        assert stale._persist()
+    assert not GraphMemory(graph.session_id, storage_dir=str(tmp_path))._nodes
 
 
 def test_write_waiting_for_the_lock_cannot_revive_a_deleted_session(tmp_path, monkeypatch):
