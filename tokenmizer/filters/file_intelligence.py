@@ -25,6 +25,7 @@ import io
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -755,7 +756,7 @@ class PDFExtractor:
         parts = [f"File: {filename} | {num_pages} pages"]
 
         # Metadata
-        meta = reader.metadata or {}
+        meta: Mapping[str, object] = reader.metadata or {}
         if meta.get("/Title"):
             parts.append(f"Title: {meta['/Title']}")
         if meta.get("/Author"):
