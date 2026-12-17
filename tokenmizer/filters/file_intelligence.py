@@ -393,8 +393,11 @@ class CSVExtractor:
         dims = sorted(dims, key=lambda c: not named(c))[:max_dims]
         # Ranked per grouping below, by how far apart the groups are.
 
-        def tally(dim: str):
-            acc: dict[str, dict[str, list[float]]] = {}
+        # group -> measure -> that group's values of the measure
+        Groups = dict[str, dict[str, list[float]]]
+
+        def tally(dim: str) -> tuple[Groups, dict[str, int]]:
+            acc: Groups = {}
             count: dict[str, int] = {}
             for r in rows:
                 g = r.get(dim)
@@ -408,7 +411,7 @@ class CSVExtractor:
                         slot.setdefault(m, []).append(v)
             return acc, count
 
-        def spread(acc, m: str) -> float:
+        def spread(acc: Groups, m: str) -> float:
             """How far apart the groups are on m, relative to its scale.
             The measure that separates the groups is the one a question
             about them is asking about, whether or not it names it."""
@@ -418,7 +421,8 @@ class CSVExtractor:
             scale = abs(sum(means) / len(means)) or 1.0
             return (max(means) - min(means)) / scale
 
-        def render(dim, acc, count, ms: list[str], with_sum: bool) -> str:
+        def render(dim: str, acc: Groups, count: dict[str, int], ms: list[str],
+                   with_sum: bool) -> str:
             lead = ms[0]
 
             def mean(g, m):
@@ -433,7 +437,10 @@ class CSVExtractor:
                     vals = acc[g].get(m)
                     if not vals:
                         continue
-                    t = sum(vals)
+                    # float(): sum() of an empty list is the int 0, so its
+                    # type includes int, whose is_integer() only exists from
+                    # Python 3.12. vals is never empty here, but say so.
+                    t = float(sum(vals))
                     if with_sum:
                         shown = f"{t:,.0f}" if t.is_integer() else f"{t:,.2f}"
                         cells.append(f"{m} sum={shown} mean={t / len(vals):,.2f}")
