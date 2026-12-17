@@ -94,6 +94,9 @@ terse_output:
   enabled: true               # left out of requests shorter than
                               # min_conversation_tokens (1500) and of requests
                               # whose max_tokens is under min_max_tokens (512)
+  wait_for_windowing: true    # and until windowing first trims the history,
+                              # so a session never costs more input than
+                              # going direct
   level: full                 # lite | full | ultra
   style: terse                # terse = shorter answers
                               # minimal = shorter answers and smaller

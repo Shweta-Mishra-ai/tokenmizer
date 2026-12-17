@@ -241,6 +241,8 @@ def _setup(model: str):
     A.settings.graph_checkpoint.storage_dir = storage
     A._graph_cache.clear()
     A._smart_window._frozen.clear()
+    A._smart_window._held.clear()
+    A._smart_window._fast.clear()
     return A, up, storage
 
 
