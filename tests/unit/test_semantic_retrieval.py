@@ -28,6 +28,8 @@ see docs/roadmap.md.
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from tokenmizer.graph_memory.graph import GraphMemory
@@ -211,10 +213,9 @@ def test_blend_is_a_noop_without_an_embedding_engine(tmp_path, monkeypatch):
 
     monkeypatch.setattr(EmbeddingEngine, "get", staticmethod(lambda: _Unavailable()))
 
-    # One graph, queried with the flag off and then on. Two separately built
-    # graphs are not comparable by order: their nodes get microsecond-apart
-    # created_at values, and the recency term in the score breaks ties
-    # differently depending on clock granularity — it did, on Windows CI.
+    # Keep the graph and clock fixed so only the semantic flag changes.
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
     graph = GraphMemory("degrade", storage_dir=str(tmp_path))
     for label in ("Use PostgreSQL", "Redis for tokens", "bcrypt hashing"):
         graph.add_node(NodeType.DECISION, label, NodeStatus.IN_PROGRESS,
