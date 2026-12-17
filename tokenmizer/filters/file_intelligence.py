@@ -433,7 +433,7 @@ class CSVExtractor:
                     vals = acc[g].get(m)
                     if not vals:
                         continue
-                    t = sum(vals)
+                    t = float(sum(vals))
                     if with_sum:
                         shown = f"{t:,.0f}" if t.is_integer() else f"{t:,.2f}"
                         cells.append(f"{m} sum={shown} mean={t / len(vals):,.2f}")
