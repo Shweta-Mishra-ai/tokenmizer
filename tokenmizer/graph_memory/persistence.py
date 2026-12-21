@@ -20,6 +20,7 @@ import json
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import asdict, fields
 from pathlib import Path
 from threading import Lock
@@ -297,6 +298,20 @@ def _orphaned(graph: GraphMemory) -> bool:
     return graph._deletion_generation < graph._deletion_marker.deleted_before
 
 
+_TRANSITION_INSERT = """INTO decision_transitions
+    (id, session_id, from_decision_id, to_decision_id,
+     from_label, to_label, trigger, reason, evidence, confidence_delta, timestamp)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)"""
+
+
+def _transition_values(t: DecisionTransition) -> tuple:
+    return (
+        t.id, t.session_id, t.from_decision_id, t.to_decision_id,
+        t.from_label, t.to_label, t.trigger, t.reason, t.evidence,
+        t.confidence_delta, t.timestamp,
+    )
+
+
 def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
     """Persist a single DecisionTransition to its own SQLite table."""
     if _orphaned(graph):
@@ -304,16 +319,7 @@ def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
     try:
         conn = graph._db_connect()
         try:
-            conn.execute(
-                """INSERT OR REPLACE INTO decision_transitions
-                   (id, session_id, from_decision_id, to_decision_id,
-                    from_label, to_label, trigger, reason, evidence,
-                    confidence_delta, timestamp)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (t.id, t.session_id, t.from_decision_id, t.to_decision_id,
-                 t.from_label, t.to_label, t.trigger, t.reason,
-                 t.evidence, t.confidence_delta, t.timestamp),
-            )
+            conn.execute("INSERT OR REPLACE " + _TRANSITION_INSERT, _transition_values(t))
             conn.commit()
         finally:
             conn.close()
@@ -572,6 +578,29 @@ def _serialize_state(graph: GraphMemory) -> tuple[dict, dict]:
         for e in graph._edges
     }
     return nodes, edges
+
+
+def insert_new_session(graph: GraphMemory) -> None:
+    """Write an imported graph and its decision history in one transaction."""
+    nodes, edges = _serialize_state(graph)
+    sid, now = graph.session_id, time.time()
+    # Plain INSERTs protect existing sessions. Import never reconciles or
+    # overwrites a live graph, even if a generated session ID collides.
+    with closing(graph._db_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO graph_meta (session_id, processed_hashes, schema_version, updated_at, version) "
+            "VALUES (?, '[]', ?, ?, 1)",
+            (sid, SCHEMA_VERSION, now),
+        )
+        conn.executemany(
+            "INSERT INTO graph_nodes (session_id, node_id, data_json, updated_at) VALUES (?,?,?,?)",
+            ((sid, key, data, now) for key, data in nodes.items()),
+        )
+        conn.executemany(
+            "INSERT INTO graph_edges (session_id, edge_key, data_json, updated_at) VALUES (?,?,?,?)",
+            ((sid, key, data, now) for key, data in edges.items()),
+        )
+        conn.executemany("INSERT " + _TRANSITION_INSERT, map(_transition_values, graph._transitions))
 
 
 def persist(graph: GraphMemory, force: bool = False) -> bool:
