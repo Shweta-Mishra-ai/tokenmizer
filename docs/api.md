@@ -24,6 +24,8 @@ Every HTTP endpoint, every CLI command, and the MCP tools. The endpoint table is
 | `/api/decision/invalidate` | POST | Mark decision as invalid |
 | `/api/sessions` | GET | The caller's sessions with node counts, last activity and a link to each graph page. Scoped by ownership: one API key never sees another's sessions |
 | `/api/session/{session_id}` | DELETE | Delete everything stored for the session: graph, cold storage, transitions, checkpoints, archived turns, cached answers and the ownership record. Owner only (anyone else gets 404). Analytics keep the request counts with the session id cleared. `tokenmizer forget <session>` calls it |
+| `/api/session/{session_id}/export` | GET | Export the owner's live graph and decision history as versioned JSON. Includes node status and relationships. Excludes archived transcripts, pruned nodes, checkpoint snapshots, and cached responses. |
+| `/api/sessions/import` | POST | Send the exported JSON as the request body. Returns 201 with a new session ID owned by the caller. Use that ID with `/api/resume/{id}`. |
 | `/api/session/{session_id}/archive` | GET | Turns windowing stopped sending, kept verbatim. `?q=` returns the best matches; without it, only the count |
 | `/api/graph/{session_id}/pruned` | GET | Nodes moved to cold storage when the session passed `graph_checkpoint.max_nodes` |
 | `/api/graph/{session_id}/restore` | POST | `?node_id=` puts one pruned node back into the live graph |
