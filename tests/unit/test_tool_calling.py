@@ -378,6 +378,8 @@ def test_tool_messages_survive_compression_and_windowing(client, monkeypatch):
     monkeypatch.setattr(app_module.settings.memory, "max_tokens_before_summary", 400)
     monkeypatch.setattr(app_module._smart_window, "token_budget", 400)
     monkeypatch.setattr(app_module._smart_window, "protect_recent", 4)
+    # Cut whenever over budget: this is about what a cut keeps, not when.
+    monkeypatch.setattr(app_module._smart_window, "payback_ratio", 0)
     history = []
     for i in range(12):
         history.append({"role": "user", "content": f"turn {i} " + "filler " * 60})

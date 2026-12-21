@@ -280,6 +280,15 @@ class TerseOutputSettings(BaseModel):
     # and the request goes upstream exactly as the client sent it. Past
     # this size it is a few percent of the request. 0 = always add it.
     min_conversation_tokens: int = Field(default=1500, ge=0)
+    # ...and out of every request until windowing first trims the session's
+    # history. Before that cut the proxy saves nothing on input, so the
+    # instruction was pure overhead: +2.5% at 40 turns against a client
+    # caching its own history. From the cut on, windowing saves far more
+    # than the instruction's ~26 tokens, so a session never costs more
+    # input than going direct. A request windowing cannot apply to (no
+    # session id, memory off) never gets it. False = the size threshold
+    # alone decides, as before.
+    wait_for_windowing: bool = True
 
 
 class PrivacySettings(BaseModel):
