@@ -375,6 +375,7 @@ class GraphMemory:
         # destroyed — persisting from this instance would overwrite a good
         # row with an empty one, so _persist() refuses while this is set.
         self._load_failed = False
+        self._transitions_load_failed = False
         # Dirty-tracking for _persist() — see that method's docstring.
         # Starts True so the first persist() call after construction always
         # writes; cleared only after a confirmed successful write.

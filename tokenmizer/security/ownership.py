@@ -203,8 +203,8 @@ class OwnershipStore:
         except Exception as e:
             raise OwnershipUnavailable(str(e)) from e
 
-    def release(self, session_id: str) -> int:
-        """Forget who owns `session_id` (it is being deleted)."""
+    def release(self, session_id: str, *, principal: str | None = None) -> int:
+        """Forget the session owner, optionally only if it matches principal."""
         # A cached grant would let the old owner past check_access for up
         # to _ALLOWED_TTL after the id was freed and claimed by someone else.
         for key in [k for k in self._allowed if k[0] == session_id]:
@@ -212,8 +212,12 @@ class OwnershipStore:
         try:
             conn = self._connect()
             try:
-                n = conn.execute("DELETE FROM session_owners WHERE session_id=?",
-                                 (session_id,)).rowcount
+                if principal is None:
+                    n = conn.execute("DELETE FROM session_owners WHERE session_id=?", (session_id,)).rowcount
+                else:
+                    n = conn.execute(
+                        "DELETE FROM session_owners WHERE session_id=? AND owner=?", (session_id, principal),
+                    ).rowcount
                 conn.commit()
             finally:
                 conn.close()

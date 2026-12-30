@@ -129,3 +129,133 @@ def test_failed_ownership_write_leaves_no_imported_graph(client, source, monkeyp
     with closing(sqlite3.connect(tmp_path / "graph_memory.db")) as conn:
         for table in ("graph_nodes", "graph_edges", "graph_meta", "decision_transitions"):
             assert conn.execute(f"SELECT DISTINCT session_id FROM {table}").fetchall() == [(_SOURCE,)]
+
+
+@pytest.mark.parametrize(("collection", "field"), [
+    ("nodes", "label"), ("nodes", "summary"), ("transitions", "from_label"),
+    ("transitions", "to_label"), ("transitions", "trigger"), ("transitions", "reason"),
+    ("transitions", "evidence"),
+])
+def test_import_rejects_fields_flagged_by_memory_safety_check(client, source, monkeypatch, collection, field):
+    from tokenmizer.graph_memory import portability
+
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    sentinel = "review-test-marker"
+    monkeypatch.setattr(portability, "is_injection_text", lambda value: value == sentinel)
+    bundle[collection][0][field] = sentinel
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 422, response.text
+    assert sentinel not in response.text
+    assert [row["session_id"] for row in client.get("/api/sessions", headers=_OWNER).json()["sessions"]] == [_SOURCE]
+
+
+def test_export_returns_unavailable_until_decision_history_can_be_read(client, source, monkeypatch):
+    _, transition = source
+    connect = GraphMemory._db_connect
+    fail = True
+
+    def db_connect(graph):
+        conn = connect(graph)
+        if fail:
+            def check(operation, table, *_):
+                if operation == sqlite3.SQLITE_READ and table == "decision_transitions":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+            conn.set_authorizer(check)
+        return conn
+
+    monkeypatch.setattr(GraphMemory, "_db_connect", db_connect)
+    app_module._graph_cache.clear()
+    url = f"/api/session/{_SOURCE}/export"
+    response = client.get(url, headers=_OWNER)
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == "Session decision history could not be read."
+    fail = False
+    response = client.get(url, headers=_OWNER)
+    assert response.status_code == 200, response.text
+    assert response.json()["transitions"][0]["id"] == transition.id
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("label", "x" * 121), ("summary", "x" * 301), ("confidence", -0.01), ("importance", 1.01),
+    ("summary", "\ud800"),
+])
+def test_import_validates_node_limits_and_unicode(client, source, field, value):
+    import json
+
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    bundle["nodes"][0][field] = value
+    response = client.post(_IMPORT, content=json.dumps(bundle), headers={**_OWNER, "Content-Type": "application/json"})
+    assert response.status_code == 422, response.text
+
+
+def test_import_rejects_excess_nodes(client, source, monkeypatch):
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    monkeypatch.setattr(app_module.settings.graph_checkpoint, "max_nodes", 1)
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 422, response.text
+
+
+def test_import_remaps_aliased_ids_and_retains_graph_relationships(client, source, tmp_path):
+    graph, _ = source
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    aliases = {node["id"]: f"portable-alias-{index}" for index, node in enumerate(bundle["nodes"])}
+    for node in bundle["nodes"]:
+        node["id"] = aliases[node["id"]]
+    for edge in bundle["edges"]:
+        edge["source_id"] = aliases[edge["source_id"]]
+        edge["target_id"] = aliases[edge["target_id"]]
+    for transition in bundle["transitions"]:
+        transition["from_decision_id"] = aliases[transition["from_decision_id"]]
+        transition["to_decision_id"] = aliases[transition["to_decision_id"]]
+
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 201, response.text
+    reopened = GraphMemory(response.json()["session_id"], storage_dir=str(tmp_path))
+    assert set(reopened._nodes) == set(graph._nodes)
+    assert {tuple(asdict(edge).values()) for edge in reopened._edges} == {
+        tuple(asdict(edge).values()) for edge in graph._edges
+    }
+    transition, = reopened.get_transitions()
+    assert reopened._nodes[transition.from_decision_id].label == transition.from_label
+    assert reopened._nodes[transition.to_decision_id].label == transition.to_label
+
+
+def test_import_rejects_duplicate_canonical_nodes(client, source):
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    bundle["nodes"].append({**bundle["nodes"][0], "id": "another-portable-id"})
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_import_releases_committed_owner_after_claim_readback_fails(client, source, tmp_path, monkeypatch, caplog, cleanup_fails):
+    from tokenmizer.api import routes_graph
+
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    ownership = app_module._ownership
+    claim = ownership.claim
+    new_ids = []
+
+    def claim_then_fail(session_id, principal):
+        assert claim(session_id, principal) == principal
+        new_ids.append(session_id)
+        raise OwnershipUnavailable("forced claim readback failure")
+
+    def fail_cleanup(*args):
+        raise sqlite3.OperationalError("forced graph cleanup failure")
+
+    monkeypatch.setattr(ownership, "claim", claim_then_fail)
+    if cleanup_fails:
+        monkeypatch.setattr(routes_graph, "delete_session_rows", fail_cleanup)
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == "Session ownership state unavailable."
+    imported, = new_ids
+    assert ownership.owner_of(imported) is None
+    assert "forced claim readback failure" in caplog.text
+    if cleanup_fails:
+        assert imported in caplog.text and "forced graph cleanup failure" in caplog.text
+    else:
+        with closing(sqlite3.connect(tmp_path / "graph_memory.db")) as conn:
+            assert conn.execute("SELECT DISTINCT session_id FROM graph_nodes").fetchall() == [(_SOURCE,)]

@@ -518,6 +518,7 @@ def get_transitions(graph: GraphMemory) -> list[DecisionTransition]:
 
 def load_transitions(graph: GraphMemory) -> None:
     """Load transitions from SQLite into memory."""
+    graph._transitions_load_failed = False
     try:
         conn = graph._db_connect()
         try:
@@ -544,10 +545,11 @@ def load_transitions(graph: GraphMemory) -> None:
         # Distinguish the benign first-run case (table not created yet,
         # debug) from real failures such as corruption or schema
         # mismatch, which must be visible at default log levels.
-        if "no such table" in str(e).lower():
+        if isinstance(e, sqlite3.OperationalError) and str(e).lower() == "no such table: decision_transitions":
             logger.debug(f"Transition load skipped (first run, table not "
                          f"created yet): {e}")
         else:
+            graph._transitions_load_failed = True
             logger.warning(f"Transition load FAILED for session "
                            f"{graph.session_id} — decision supersession "
                            f"history unavailable this session: "

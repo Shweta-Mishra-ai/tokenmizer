@@ -39,6 +39,7 @@ from tokenmizer.api import app as app_module
 from tokenmizer.core.tokenizer import count_tokens
 from tokenmizer.graph_memory.persistence import delete_session_rows
 from tokenmizer.graph_memory.portability import (
+    SessionImportError,
     SessionMemory,
     export_session_memory,
     import_session_memory,
@@ -688,6 +689,10 @@ async def export_session(session_id: str) -> SessionMemory:
     async with _locked_graph(session_id) as graph:
         if graph._load_failed:
             raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        if graph._transitions_load_failed:
+            await asyncio.to_thread(graph._load_transitions)
+            if graph._transitions_load_failed:
+                raise HTTPException(status_code=503, detail="Session decision history could not be read.")
         bundle = export_session_memory(graph)
     if bundle is None:
         raise HTTPException(status_code=404, detail="No graph memory to export in this session.")
@@ -703,7 +708,16 @@ def _save_imported_session(bundle: SessionMemory, principal: str) -> str:
         if app_module._ownership.claim(session_id, principal) != principal:
             raise OwnershipUnavailable("Could not claim the imported session.")
     except OwnershipUnavailable:
-        delete_session_rows(graph._db_path.parent, session_id)
+        # A claim can commit before its readback fails. Attempt both
+        # cleanups independently and keep the original ownership error.
+        try:
+            delete_session_rows(graph._db_path.parent, session_id)
+        except Exception:
+            logger.exception("Could not remove graph rows for failed import %s", session_id)
+        try:
+            app_module._ownership.release(session_id, principal=principal)
+        except Exception:
+            logger.exception("Could not release ownership for failed import %s", session_id)
         raise
     return session_id
 
@@ -713,6 +727,8 @@ async def import_session(request: Request, bundle: SessionMemory):
     """Import a graph into a new session owned by the authenticated caller."""
     try:
         session_id = await asyncio.to_thread(_save_imported_session, bundle, request.state.principal)
+    except SessionImportError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except OwnershipUnavailable as e:
         logger.error("Session import ownership failed: %s", e)
         raise HTTPException(status_code=503, detail="Session ownership state unavailable.") from e

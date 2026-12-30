@@ -2,17 +2,23 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
-from dataclasses import replace
+from dataclasses import fields, replace
+from math import isfinite
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from tokenmizer.graph_memory.persistence import edge_key, insert_new_session
-from tokenmizer.graph_memory.types import DecisionTransition, MemoryEdge, MemoryNode
+from tokenmizer.graph_memory.types import DecisionTransition, MemoryEdge, MemoryNode, NodeType
+from tokenmizer.security.fencing import is_injection_text
 from tokenmizer.security.redaction import redact
 
 if TYPE_CHECKING:
     from tokenmizer.graph_memory.graph import GraphMemory
+
+
+class SessionImportError(ValueError):
+    """The session bundle cannot be imported safely."""
 
 
 class SessionMemory(BaseModel):
@@ -71,14 +77,72 @@ def export_session_memory(graph: GraphMemory) -> SessionMemory | None:
     )
 
 
+def _validate_import(bundle: SessionMemory, max_nodes: int) -> None:
+    # The normal pruning target is soft for active decisions. Allow room for
+    # a graph above that target while capping untrusted imports.
+    if len(bundle.nodes) > 2 * max_nodes:
+        raise SessionImportError("Session memory exceeds the configured import node limit.")
+
+    for group in (bundle.nodes, bundle.edges, bundle.transitions):
+        for item in group:
+            for field in fields(item):
+                value = getattr(item, field.name)
+                if isinstance(value, str):
+                    try:
+                        value.encode("utf-8")
+                    except UnicodeEncodeError as e:
+                        raise SessionImportError("Session memory contains invalid Unicode.") from e
+                elif isinstance(value, float) and not isfinite(value):
+                    raise SessionImportError("Session memory contains a non-finite number.")
+
+    for node in bundle.nodes:
+        if not node.label.strip() or len(node.label) > 120 or len(node.summary) > 300:
+            raise SessionImportError("Node labels must have 1–120 characters and summaries at most 300.")
+        if not (0 <= node.importance <= 1 and 0 <= node.confidence <= 1):
+            raise SessionImportError("Node importance and confidence must be between 0 and 1.")
+        if is_injection_text(node.label) or is_injection_text(node.summary):
+            raise SessionImportError("Session memory contains text rejected by the memory safety check.")
+
+    for transition in bundle.transitions:
+        if any(is_injection_text(text) for text in (
+            transition.from_label, transition.to_label, transition.trigger, transition.reason, transition.evidence,
+        )):
+            raise SessionImportError("Session memory contains text rejected by the memory safety check.")
+
+
 def import_session_memory(graph: GraphMemory, bundle: SessionMemory) -> None:
     if graph._disk_version != 0 or graph._nodes or graph._edges or graph._transitions:
         raise sqlite3.OperationalError("Could not open a fresh graph for session import.")
 
-    graph._nodes = {node.id: _redacted_node(node) for node in bundle.nodes}
-    graph._edges = bundle.edges
-    graph._transitions = [
-        replace(_redacted_transition(t), id=uuid.uuid4().hex, session_id=graph.session_id)
-        for t in bundle.transitions
-    ]
+    _validate_import(bundle, graph.max_nodes)
+    ids: dict[str, str] = {}
+    nodes: dict[str, MemoryNode] = {}
+    for node in bundle.nodes:
+        clean = _redacted_node(node)
+        label = clean.label[:120]
+        new_id = graph._node_id(node.type.value, graph._normalize_label(label))
+        if new_id in nodes:
+            raise SessionImportError("Imported nodes must have distinct normalized type and label pairs.")
+        ids[node.id] = new_id
+        nodes[new_id] = replace(clean, id=new_id, label=label, summary=clean.summary[:300])
+
+    def decision_id(old_id: str, label: str) -> str:
+        # Pruned decisions can appear only in the transition history.
+        return ids.get(old_id) or graph._node_id(NodeType.DECISION.value, graph._normalize_label(label[:120]))
+
+    edges = [replace(edge, source_id=ids[edge.source_id], target_id=ids[edge.target_id]) for edge in bundle.edges]
+    transitions = []
+    for original in bundle.transitions:
+        transition = _redacted_transition(original)
+        transitions.append(replace(
+            transition,
+            id=uuid.uuid4().hex,
+            session_id=graph.session_id,
+            from_decision_id=decision_id(transition.from_decision_id, transition.from_label),
+            to_decision_id=decision_id(transition.to_decision_id, transition.to_label),
+        ))
+
+    graph._nodes = nodes
+    graph._edges = edges
+    graph._transitions = transitions
     insert_new_session(graph)
