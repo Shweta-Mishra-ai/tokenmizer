@@ -234,6 +234,47 @@ class TestReasoningViews:
             assert c["relation"]
             assert c["source"]["id"] and c["target"]["id"]
 
+    def test_impact_expands_through_replacement_only_when_requested(self, graph, monkeypatch):
+        monkeypatch.setattr("tokenmizer.graph_memory.reasoning._semantic_matches", lambda *_: [])
+        old = graph.add_node(NodeType.DECISION, "Use Redis for jobs", NodeStatus.SUPERSEDED)
+        new = graph.add_node(NodeType.DECISION, "Use Kafka for jobs", NodeStatus.COMPLETED)
+        touched = graph.add_node(NodeType.FILE, "workers/queue.py", NodeStatus.COMPLETED)
+        third = graph.add_node(NodeType.TASK, "Remove the old queue adapter", NodeStatus.PENDING)
+        graph.add_edge(new, old, EdgeType.SUPERSEDES)
+        graph.add_edge(new, touched, EdgeType.RELATED_TO)
+        graph.add_edge(touched, third, EdgeType.RELATED_TO)
+
+        direct = impact(graph, "Redis")
+        assert set(direct) == {"query", "matches", "connections"}
+        assert len(direct["connections"]) == 1
+        result = impact(graph, "Redis", depth=2)
+        assert result["connections"] == direct["connections"]
+        path, = result["paths"]
+        assert (path["start_id"], path["via_id"], path["end_id"]) == (old, new, touched)
+        assert [hop["relation"] for hop in path["hops"]] == ["supersedes", "related_to"]
+        assert path["hops"][0]["source"]["id"] == new
+        assert impact(graph, "", depth=2)["paths"] == []
+        with pytest.raises(ValueError, match="Impact depth"):
+            impact(graph, "Redis", depth=3)
+
+    def test_impact_skips_pruned_paths_and_already_direct_destinations(self, graph, monkeypatch):
+        monkeypatch.setattr("tokenmizer.graph_memory.reasoning._semantic_matches", lambda *_: [])
+        root = graph.add_node(NodeType.TASK, "Original queue migration", NodeStatus.PENDING)
+        via = graph.add_node(NodeType.FILE, "worker.py", NodeStatus.COMPLETED)
+        direct = graph.add_node(NodeType.FILE, "settings.py", NodeStatus.COMPLETED)
+        indirect = graph.add_node(NodeType.FILE, "queue.py", NodeStatus.COMPLETED)
+        pruned = graph.add_node(NodeType.FILE, "pruned.py", NodeStatus.COMPLETED)
+        unreachable = graph.add_node(NodeType.FILE, "disconnected.py", NodeStatus.COMPLETED)
+        for left, right in ((root, via), (root, direct), (root, pruned), (via, direct),
+                            (via, indirect), (pruned, unreachable)):
+            graph.add_edge(left, right, EdgeType.RELATED_TO)
+        graph._nodes[pruned]._evicted = True
+
+        result = impact(graph, "Original queue migration", depth=2)
+        assert len(result["connections"]) == 2
+        assert [path["end_id"] for path in result["paths"]] == [indirect]
+        assert impact(graph, "pruned.py", depth=2)["matches"] == []
+
     def test_decision_history_groups_by_topic(self, story_graph):
         hist = decision_history(story_graph)
         assert "database" in hist
@@ -256,11 +297,27 @@ class TestReasoningViews:
                              NodeStatus.COMPLETED)
         # Force the superseded one back to COMPLETED, simulating a tracker miss
         graph._nodes[id1].status = NodeStatus.COMPLETED
+        graph._nodes[id1].valid_from = 10
+        graph._nodes[id2].valid_from = 20
+        graph._nodes[id1].updated_at = 30
         issues = consistency_check(graph)
         kinds = [i["kind"] for i in issues]
         assert "active_contradiction" in kinds
         flagged = next(i for i in issues if i["kind"] == "active_contradiction")
         assert set(flagged["ids"]) == {id1, id2}
+        assert flagged["suggestion"]["newer_id"] == id2
+        assert graph._nodes[id1].status == graph._nodes[id2].status == NodeStatus.COMPLETED
+        graph._nodes[id1].valid_from = graph._nodes[id2].valid_from
+        assert "suggestion" not in next(i for i in consistency_check(graph) if i["kind"] == "active_contradiction")
+
+    def test_reasoning_ignores_evicted_active_decisions(self, graph):
+        first = graph.add_node(NodeType.DECISION, "Use Redis for jobs", NodeStatus.COMPLETED)
+        second = graph.add_node(NodeType.DECISION, "Use Kafka for jobs", NodeStatus.COMPLETED)
+        graph._nodes[first].status = NodeStatus.COMPLETED
+        graph._nodes[second]._evicted = True
+        summary = summarize_reasoning(graph)
+        assert [node["id"] for node in summary["active_decisions"]] == [first]
+        assert not any(issue["kind"] == "active_contradiction" for issue in summary["consistency"])
 
     def test_consistency_flags_missing_transition(self, graph):
         nid = graph.add_node(NodeType.DECISION, "Use PostgreSQL for storage",
@@ -317,6 +374,78 @@ class TestReasoningEndpoints:
         body = r.json()
         assert body["chain"], "supersession chain must be present"
         assert "SQLite" in body["current"]["label"]
+
+    def test_impact_endpoint_reads_two_hops_from_persisted_session(self, client, tmp_path, monkeypatch):
+        from tokenmizer.api import app as app_module
+
+        monkeypatch.setattr(app_module.settings.graph_checkpoint, "storage_dir", str(tmp_path))
+        monkeypatch.setattr("tokenmizer.graph_memory.reasoning._semantic_matches", lambda *_: [])
+        session = "two-hop-sqlite"
+        graph = GraphMemory(session, storage_dir=str(tmp_path), semantic_retrieval=False)
+        old = graph.add_node(NodeType.DECISION, "Route mail through SMTP", NodeStatus.SUPERSEDED)
+        new = graph.add_node(NodeType.DECISION, "Route mail through a local spool", NodeStatus.COMPLETED)
+        file = graph.add_node(NodeType.FILE, "mailer/spool.py", NodeStatus.COMPLETED)
+        graph.add_edge(new, old, EdgeType.SUPERSEDES)
+        graph.add_edge(new, file, EdgeType.RELATED_TO)
+        assert graph._persist(force=True)
+        app_module._graph_cache.pop(session, None)
+
+        url = f"/api/graph/{session}/impact"
+        default = client.get(url, params={"q": "SMTP"})
+        assert default.status_code == 200 and "paths" not in default.json()
+        response = client.get(url, params={"q": "SMTP", "depth": 2})
+        assert response.status_code == 200, response.text
+        path, = response.json()["paths"]
+        assert path["start_id"] == old and path["end_id"] == file
+        assert path["hops"][-1]["target"]["label"] == "mailer/spool.py"
+        assert client.get(url, params={"q": "SMTP", "depth": 3}).status_code == 422
+
+    @pytest.mark.parametrize("view", ["impact?q=storage&depth=2", "reasoning"])
+    def test_reasoning_graph_read_failure_is_unavailable(self, client, tmp_path, view):
+        graph = self._seed("unavailable-reasoning", tmp_path)
+        graph._load_failed = True
+        response = client.get(f"/api/graph/unavailable-reasoning/{view}")
+        assert response.status_code == 503, response.text
+
+    def test_reasoning_history_read_failure_is_unavailable(self, client, tmp_path, monkeypatch):
+        graph = self._seed("unavailable-reasoning-history", tmp_path)
+        monkeypatch.setattr(graph, "_transitions_load_failed", True, raising=False)
+        response = client.get("/api/graph/unavailable-reasoning-history/reasoning")
+        assert response.status_code == 503, response.text
+
+    def test_impact_checks_ownership_and_passes_a_stable_snapshot(self, client, tmp_path, monkeypatch):
+        import asyncio
+
+        from tokenmizer.api import app as app_module
+        from tokenmizer.graph_memory import reasoning
+        from tokenmizer.security.ownership import OwnershipStore, principal_for_key
+
+        owner, other = "impact-owner-test-key", "impact-other-test-key"
+        monkeypatch.setattr(app_module.settings, "api_keys", [owner, other])
+        ownership = OwnershipStore(str(tmp_path))
+        monkeypatch.setattr(app_module, "_ownership", ownership)
+        session = "owned-impact"
+        graph = self._seed(session, tmp_path)
+        assert ownership.claim(session, principal_for_key(owner)) == principal_for_key(owner)
+        run_impact = reasoning.impact_from_state
+
+        def check_snapshot(nodes, edges, query, *, depth):
+            assert nodes and edges
+            assert all(graph._nodes[node_id] is not node for node_id, node in nodes.items())
+            assert all(edge is not original for edge, original in zip(edges, graph._edges, strict=True))
+            with pytest.raises(RuntimeError, match="no running event loop"):
+                asyncio.get_running_loop()
+            return run_impact(nodes, edges, query, depth=depth)
+
+        monkeypatch.setattr(reasoning, "impact_from_state", check_snapshot)
+        monkeypatch.setattr(reasoning, "_semantic_matches", lambda *_: [])
+        url = f"/api/graph/{session}/impact"
+        params = {"q": "storage", "depth": 2}
+        assert client.get(url, params=params).status_code == 401
+        assert client.get(url, params=params, headers={"X-API-Key": other}).status_code == 404
+        result = client.get(url, params=params, headers={"X-API-Key": owner})
+        assert result.status_code == 200, result.text
+        assert result.json()["connections"]
 
     def test_reasoning_endpoint(self, client, tmp_path):
         self._seed("reason-view-test", tmp_path)

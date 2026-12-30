@@ -7,9 +7,8 @@ The graph stores facts (nodes), relations (edges), and causal history
   why(graph, query)          "Why is X the current choice?" — walks the
                              supersession chain and returns the full
                              old→new trail with triggers/reasons/evidence.
-  impact(graph, query)       "What is connected to X?" — typed 1-hop
-                             neighborhood (files a decision touches, tasks
-                             an error blocks, ...).
+  impact(graph, query)       "What is connected to X?" — typed direct
+                             connections and optional two-hop paths.
   decision_history(graph)    Timeline of decisions grouped by topic bucket.
   consistency_check(graph)   Ontology-based audit: contradictions the
                              tracker missed, superseded decisions with no
@@ -27,6 +26,7 @@ on the query path (same local model the semantic cache already uses).
 from __future__ import annotations
 
 import time
+from collections import defaultdict
 from typing import TYPE_CHECKING
 
 from tokenmizer.graph_memory.decision_tracker import classify_topics
@@ -35,6 +35,7 @@ from tokenmizer.graph_memory.ontology import (
 )
 from tokenmizer.graph_memory.types import (
     DecisionTransition,
+    MemoryEdge,
     MemoryNode,
     NodeStatus,
     NodeType,
@@ -188,40 +189,60 @@ def why(graph: GraphMemory, query: str) -> dict:
     }
 
 
-def impact(graph: GraphMemory, query: str) -> dict:
-    """
-    Typed 1-hop neighborhood of every node matching `query` — which files,
-    tasks, errors, dependencies are connected, and via which relation.
-    Widened with semantic matches the same way why() is — see
-    _semantic_matches.
-    """
+def _connection_brief(edge: MemoryEdge, nodes: dict[str, MemoryNode]) -> dict:
+    return {"relation": edge.type.value, "source": _node_brief(nodes[edge.source_id]),
+            "target": _node_brief(nodes[edge.target_id])}
+
+
+def impact(graph: GraphMemory, query: str, *, depth: int = 1) -> dict:
+    """Return direct connections and optionally two-hop evidence paths."""
+    return impact_from_state(graph._nodes, graph._edges, query, depth=depth)
+
+
+def impact_from_state(nodes: dict[str, MemoryNode], edges: list[MemoryEdge], query: str, *, depth: int) -> dict:
+    """Find impact in a graph state that the caller keeps stable while this runs."""
+    if depth not in (1, 2):
+        raise ValueError("Impact depth must be 1 or 2.")
+    nodes = {node.id: node for node in nodes.values() if not node._evicted}
     q = (query or "").lower().strip()
-    matched = [n for n in graph._nodes.values() if q and q in n.label.lower()]
+    matched = [n for n in nodes.values() if q and q in n.label.lower()]
     matched_ids = {n.id for n in matched}
     if q:
-        remaining = [n for n in graph._nodes.values() if n.id not in matched_ids]
+        remaining = [n for n in nodes.values() if n.id not in matched_ids]
         extra = _semantic_matches(query, remaining)
         matched += extra
         matched_ids |= {n.id for n in extra}
 
     connections = []
-    for e in graph._edges:
-        if e.source_id in matched_ids or e.target_id in matched_ids:
-            src = graph._nodes.get(e.source_id)
-            tgt = graph._nodes.get(e.target_id)
-            if src is None or tgt is None:
-                continue
-            connections.append({
-                "relation": e.type.value,
-                "source": _node_brief(src),
-                "target": _node_brief(tgt),
-            })
+    adjacent: dict[str, list[tuple[str, MemoryEdge]]] = defaultdict(list)
+    for edge in edges:
+        if edge.source_id not in nodes or edge.target_id not in nodes:
+            continue
+        if edge.source_id in matched_ids or edge.target_id in matched_ids:
+            connections.append(_connection_brief(edge, nodes))
+        if depth == 2 and edge.source_id != edge.target_id:
+            adjacent[edge.source_id].append((edge.target_id, edge))
+            adjacent[edge.target_id].append((edge.source_id, edge))
 
-    return {
-        "query": query,
-        "matches": [_node_brief(n) for n in matched],
-        "connections": connections,
-    }
+    result = {"query": query, "matches": [_node_brief(n) for n in matched], "connections": connections}
+    if depth == 2:
+        paths = []
+        for node in matched:
+            neighbors = adjacent[node.id]
+            reached = {node.id, *(neighbor_id for neighbor_id, _ in neighbors)}
+            if len(reached) == len(nodes):
+                continue
+            for via_id, first in neighbors:
+                for end_id, second in adjacent[via_id]:
+                    if end_id in reached:
+                        continue
+                    reached.add(end_id)
+                    paths.append({
+                        "start_id": node.id, "via_id": via_id, "end_id": end_id,
+                        "hops": [_connection_brief(first, nodes), _connection_brief(second, nodes)],
+                    })
+        result["paths"] = paths
+    return result
 
 
 def decision_history(graph: GraphMemory) -> dict:
@@ -243,7 +264,7 @@ def decision_history(graph: GraphMemory) -> dict:
 def consistency_check(graph: GraphMemory) -> list[dict]:
     """
     Ontology-based audit of the graph's current state. Returns a list of
-    anomalies (empty list = consistent). Each anomaly: {kind, detail, ids}.
+    anomalies (empty list = consistent). Active conflicts can include a review suggestion.
     """
     issues: list[dict] = []
     transitions = graph.get_transitions()
@@ -251,21 +272,27 @@ def consistency_check(graph: GraphMemory) -> list[dict]:
 
     # 1. Two ACTIVE decisions sharing a topic — a contradiction the
     #    supersession tracker failed to catch (e.g. vocabulary gap).
-    active = [n for n in graph._nodes.values()
-              if n.type == NodeType.DECISION and n.status == NodeStatus.COMPLETED]
-    for i, a in enumerate(active):
-        ta = classify_topics(a.label, a.summary)
+    active = [(n, classify_topics(n.label, n.summary)) for n in graph._nodes.values()
+              if n.type == NodeType.DECISION and n.status == NodeStatus.COMPLETED and not n._evicted]
+    for i, (a, ta) in enumerate(active):
         if not ta:
             continue
-        for b in active[i + 1:]:
-            shared = ta & classify_topics(b.label, b.summary)
+        for b, tb in active[i + 1:]:
+            shared = ta & tb
             if shared:
-                issues.append({
+                issue: dict[str, object] = {
                     "kind": "active_contradiction",
                     "detail": (f"Two active decisions share topic(s) "
                                f"{sorted(shared)}: {a.label!r} vs {b.label!r}"),
                     "ids": [a.id, b.id],
-                })
+                }
+                if a.valid_from > 0 and b.valid_from > 0 and a.valid_from != b.valid_from:
+                    newer = a if a.valid_from > b.valid_from else b
+                    issue["suggestion"] = {
+                        "newer_id": newer.id,
+                        "detail": f"Review {newer.label!r} first because it was recorded later.",
+                    }
+                issues.append(issue)
 
     # 2. SUPERSEDED decision with no transition record — history lost.
     for n in graph._nodes.values():
@@ -300,7 +327,7 @@ def summarize_reasoning(graph: GraphMemory) -> dict:
     now = time.time()
     active_decisions = [
         _node_brief(n) for n in graph._nodes.values()
-        if n.type == NodeType.DECISION and n.status == NodeStatus.COMPLETED
+        if n.type == NodeType.DECISION and n.status == NodeStatus.COMPLETED and not n._evicted
     ]
     recent_changes = [
         _transition_brief(t) for t in graph.get_transitions()
