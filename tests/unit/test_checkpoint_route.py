@@ -10,6 +10,8 @@ just never passed any.
 """
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -44,6 +46,39 @@ def test_transcript_in_the_body_is_extracted_into_the_graph(client):
     stats = client.get("/api/graph/ckpt-msgs").json()
     assert stats["node_count"] >= 1
     assert "decision" in stats["by_type"]
+
+
+def test_checkpoint_list_marks_a_failed_read_without_changing_the_array(client, monkeypatch, tmp_path):
+    manager = CheckpointManager(str(tmp_path))
+    monkeypatch.setattr(app_module, "_checkpoint_mgr", manager)
+    session = "checkpoint-read"
+    path = f"/api/checkpoints/{session}"
+    status_header = "X-TokenMizer-Checkpoint-Read-Status"
+    empty = client.get(path)
+    assert empty.status_code == 200
+    assert empty.json() == []
+    assert status_header not in empty.headers
+
+    saved = client.post("/api/checkpoint", params={"session_id": session})
+    assert saved.status_code == 200
+
+    def fail_read():
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(manager, "_db_connect", fail_read)
+        failed = client.get(path, headers={"Origin": "http://localhost:3000"})
+        assert manager.list_checkpoints(session) == []
+    assert failed.status_code == 200
+    assert failed.json() == []
+    assert failed.headers[status_header] == "unavailable"
+    assert failed.headers["Cache-Control"] == "no-store"
+    assert status_header in failed.headers["Access-Control-Expose-Headers"]
+
+    recovered = client.get(path)
+    assert recovered.status_code == 200
+    assert recovered.json()[0]["checkpoint_id"] == saved.json()["checkpoint_id"]
+    assert status_header not in recovered.headers
 
 
 def test_checkpoint_preserves_tool_call_message_shape(client, monkeypatch, tmp_path):

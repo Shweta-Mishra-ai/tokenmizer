@@ -36,6 +36,7 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from tokenmizer.api import app as app_module
+from tokenmizer.core.errors import CheckpointReadError
 from tokenmizer.core.tokenizer import count_tokens
 from tokenmizer.security.auth import verify_api_key
 from tokenmizer.security.ownership import (
@@ -48,6 +49,11 @@ from tokenmizer.security.redaction import redact_messages
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_CHECKPOINT_UNAVAILABLE_HEADERS = {
+    app_module.CHECKPOINT_READ_STATUS_HEADER: "unavailable",
+    "Cache-Control": "no-store",
+}
 
 
 @asynccontextmanager
@@ -527,8 +533,12 @@ async def list_sessions(request: Request, limit: int = 100):
 
 
 @router.get("/api/checkpoints/{session_id}", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
-async def list_checkpoints(session_id: str):
-    return app_module._checkpoint_mgr.list_checkpoints(session_id)
+async def list_checkpoints(session_id: str, response: Response):
+    try:
+        return app_module._checkpoint_mgr.list_checkpoints(session_id, raise_on_error=True)
+    except CheckpointReadError:
+        response.headers.update(_CHECKPOINT_UNAVAILABLE_HEADERS)
+        return []
 
 
 @router.get(
@@ -722,7 +732,7 @@ def _live_resume(graph, level: str, next_action: str = "") -> str:
 
 
 @router.get("/api/resume/{session_id}", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
-async def get_resume(session_id: str, level: str = "standard"):
+async def get_resume(session_id: str, response: Response, level: str = "standard"):
     """Get resume context for a session. level: critical | standard | full
 
     Source of truth is the graph, not the checkpoint table. A checkpoint is
@@ -748,11 +758,23 @@ async def get_resume(session_id: str, level: str = "standard"):
     try:
         if level not in ("critical", "standard", "full"):
             level = "standard"
-        ckpt = app_module._checkpoint_mgr.get_latest(session_id)
+        checkpoint_read_failed = False
+        try:
+            ckpt = app_module._checkpoint_mgr.get_latest(session_id, raise_on_error=True)
+        except CheckpointReadError:
+            checkpoint_read_failed = True
+            ckpt = None
+
         async with _locked_graph(session_id) as graph:
             live_nodes = [n for n in graph._nodes.values() if not n._evicted]
 
             if not ckpt and not live_nodes:
+                if checkpoint_read_failed:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Checkpoint history is temporarily unavailable.",
+                        headers=_CHECKPOINT_UNAVAILABLE_HEADERS,
+                    )
                 raise HTTPException(
                     status_code=404,
                     detail="No checkpoint found for session, and its graph memory is "
@@ -779,6 +801,8 @@ async def get_resume(session_id: str, level: str = "standard"):
                 }
                 text = resume_map.get(level, ckpt.resume_standard)
                 source = "checkpoint"
+            if checkpoint_read_failed:
+                response.headers.update(_CHECKPOINT_UNAVAILABLE_HEADERS)
             return {
                 "session_id": session_id,
                 "checkpoint_id": ckpt.checkpoint_id if ckpt else None,

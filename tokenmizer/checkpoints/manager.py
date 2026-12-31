@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import sqlite3
 
-from tokenmizer.core.errors import CheckpointPersistError
+from tokenmizer.core.errors import CheckpointPersistError, CheckpointReadError
 from tokenmizer.core.tokenizer import count_tokens
 from tokenmizer.graph_memory.graph import GraphMemory
 
@@ -488,7 +488,8 @@ class CheckpointManager:
             conn.close()
         return n
 
-    def get_latest(self, session_id: str) -> Checkpoint | None:
+    def get_latest(self, session_id: str, *, raise_on_error: bool = False) -> Checkpoint | None:
+        """Read the latest checkpoint. Opt in to distinguishing failure from absence."""
         try:
             conn = self._db_connect()
             try:
@@ -506,21 +507,12 @@ class CheckpointManager:
             return self._row_to_checkpoint(row)
         except Exception as e:
             logger.error(f"Checkpoint load failed: {e}")
+            if raise_on_error:
+                raise CheckpointReadError("Could not read the latest checkpoint.") from e
             return None
 
-    def list_checkpoints(self, session_id: str) -> list[dict]:
-        """
-        Returns checkpoint metadata for a session, newest first.
-
-        A DB read failure here must not be indistinguishable from
-        "this session genuinely has zero checkpoints" — both returned `[]`
-        with zero logging. A caller (e.g. the /api/checkpoints/{session_id}
-        endpoint) would show an empty list to the user with no way to tell
-        whether checkpointing is broken or just hasn't run yet. We still
-        return [] on failure (changing the return type here would break the
-        API contract), but now we log it at error level so it's actually
-        visible in production instead of invisible by design.
-        """
+    def list_checkpoints(self, session_id: str, *, raise_on_error: bool = False) -> list[dict]:
+        """Read checkpoint metadata newest first, optionally surfacing storage failures."""
         try:
             conn = self._db_connect()
             try:
@@ -538,6 +530,8 @@ class CheckpointManager:
             ]
         except Exception as e:
             logger.error(f"Checkpoint list query failed for session {session_id}: {e}")
+            if raise_on_error:
+                raise CheckpointReadError("Could not list checkpoints.") from e
             return []
 
     def get_latest_diff(self, session_id: str, *, from_checkpoint_id: str | None = None) -> dict | None:

@@ -12,7 +12,7 @@ Every HTTP endpoint, every CLI command, and the MCP tools. The endpoint table is
 | `/api/resume/{id}` | GET | Resume context. Built live from the graph whenever it is newer than the latest checkpoint (or there is none) — `source: "live_graph"` — else from the checkpoint. 404 only when both are empty |
 | `/api/checkpoint` | POST | Manual checkpoint. Optional JSON body `{"messages": [{role, content}, ...]}` is extracted into the graph first, so a checkpoint made outside the proxy (MCP tool, CLI) populates the session |
 | `/api/analyze` | POST | File → token-budgeted digest (CSV/JSON/PDF/Excel/logs/code) |
-| `/api/checkpoints/{id}` | GET | List a session's checkpoints |
+| `/api/checkpoints/{id}` | GET | List a session's checkpoints as a JSON array. See checkpoint read status below |
 | `/api/checkpoints/{id}/diff` | GET | Compare the two latest saved checkpoints by default. Pass `?from_checkpoint_id=<id>` to compare an earlier checkpoint in the same session with the latest. Returns both checkpoint IDs, added and removed nodes, and status changes with labels. Returns 404 if the requested pair does not exist. |
 | `/api/graph/{id}/viz` | GET | Graph as D3-compatible JSON |
 | `/api/graph/{id}/history` | GET | Graph state at a point in time |
@@ -35,6 +35,15 @@ Every HTTP endpoint, every CLI command, and the MCP tools. The endpoint table is
 | `/api/stats` | GET | Token savings analytics. With several `api_keys`, only the caller's own sessions |
 | `/health` | GET | Liveness AND durability. `status` is `degraded`, not `ok`, when a write has failed, a session's stored graph could not be read, storage is not durable, or memory was displaced by corruption recovery; the counters behind it are in the body. No API key required |
 | `/docs` | GET | Swagger UI |
+
+### Checkpoint read status
+
+`X-TokenMizer-Checkpoint-Read-Status: unavailable` signals that a
+checkpoint read failed for this request. The checkpoint list still returns a
+JSON array. An empty array without the header means the read found no
+checkpoints. Resume still serves the live graph when it can and includes the
+header. If it cannot serve a live graph after a failed read, it returns 503.
+Responses marked unavailable include `Cache-Control: no-store`.
 
 ### Tool calling
 
