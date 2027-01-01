@@ -30,8 +30,10 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from copy import copy
+from dataclasses import replace
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
@@ -363,6 +365,20 @@ async def get_graph_why(session_id: str, q: str):
         return why(graph, q)
 
 
+@router.get("/api/graph/{session_id}/impact", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
+async def get_graph_impact(session_id: str, q: str, depth: int = Query(1, ge=1, le=2)):
+    """Read the links and optional two-hop paths for matching session memory."""
+    from tokenmizer.graph_memory.reasoning import impact_from_state
+    async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        # Read a stable copy before running embedding lookup and traversal in a worker.
+        nodes = {node_id: replace(node) for node_id, node in graph._nodes.items() if not node._evicted}
+        edges = [replace(edge) for edge in graph._edges
+                 if edge.source_id in nodes and edge.target_id in nodes]
+    return await asyncio.to_thread(impact_from_state, nodes, edges, q, depth=depth)
+
+
 @router.get("/api/graph/{session_id}/reasoning", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
 async def get_graph_reasoning(session_id: str):
     """Full reasoning view over session memory: active decisions, recent
@@ -370,6 +386,18 @@ async def get_graph_reasoning(session_id: str):
     consistency audit (contradictions, missing/dangling transitions)."""
     from tokenmizer.graph_memory.reasoning import summarize_reasoning
     async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        if getattr(graph, "_transitions_load_failed", False):
+            # Retry on a copy so a failed or cancelled read cannot clear live history.
+            retry = copy(graph)
+            await asyncio.to_thread(retry._load_transitions)
+            if getattr(retry, "_transitions_load_failed", False):
+                raise HTTPException(status_code=503, detail="Session decision history could not be read.")
+            transitions = {t.id: t for t in retry._transitions}
+            transitions.update((t.id, t) for t in graph._transitions)
+            graph._transitions = list(transitions.values())
+            vars(graph)["_transitions_load_failed"] = False
         return summarize_reasoning(graph)
 
 
