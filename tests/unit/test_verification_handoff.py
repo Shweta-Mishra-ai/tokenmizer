@@ -47,6 +47,24 @@ def test_pass_reuse_checks_real_inputs(workspace, tmp_path, monkeypatch, capsys)
         assert capsys.readouterr().out == "ran the check\n"
 
 
+def test_git_settings_change_invalidates_saved_pass(workspace, tmp_path):
+    store = tmp_path / "receipts.db"
+    (workspace / "source.txt").write_text("changed   \n", encoding="utf-8")
+    command = ["git", "diff", "--check"]
+    options = {"reuse": True, "inputs": [], "cwd": workspace, "store": store}
+
+    subprocess.run(
+        ["git", "config", "core.whitespace", "-blank-at-eol"], cwd=workspace, check=True,
+    )
+    assert run_verification(command, **options) == 0
+
+    subprocess.run(
+        ["git", "config", "core.whitespace", "blank-at-eol"], cwd=workspace, check=True,
+    )
+    assert run_verification(command, **options) == 2
+    assert "trailing whitespace" in verification_context(workspace, store)
+
+
 @pytest.mark.parametrize("source", ["startup", "compact"])
 def test_hook_returns_actual_blocker_until_same_check_passes(workspace, tmp_path, source):
     store = tmp_path / "receipts.db"
@@ -92,3 +110,17 @@ def test_secret_arguments_and_echoed_failures_stay_out_of_receipts(workspace, tm
     assert "--api-key" in context
     assert credential not in context
     assert credential.encode() not in store.read_bytes()
+
+
+def test_failed_launch_is_recorded_as_a_blocker(workspace, tmp_path):
+    store = tmp_path / "receipts.db"
+    executable = tmp_path / Path(sys.executable).name
+    executable.write_bytes(b"invalid executable\n")
+    executable.chmod(0o755)
+    command = [str(executable), "--version"]
+    options = {"reuse": True, "inputs": [], "cwd": workspace, "store": store}
+
+    assert run_verification(command, **options) == 126
+    context = verification_context(workspace, store)
+    assert "(exit 126)" in context
+    assert "Blocked:" in context and "Could not launch executable" in context

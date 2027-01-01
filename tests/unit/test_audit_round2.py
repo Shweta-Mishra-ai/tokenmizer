@@ -695,6 +695,8 @@ def test_the_output_instruction_never_rewrites_a_cached_prefix(client, monkeypat
     provider's cache missed on the whole history: +10% on a 40-turn replay."""
     c, fake = client
     monkeypatch.setattr(app_module.settings.terse_output, "min_conversation_tokens", 200)
+    # Placement, not timing: switch on by size alone (see test_terse_gate.py).
+    monkeypatch.setattr(app_module.settings.terse_output, "wait_for_windowing", False)
     history, systems = [], []
     for i in range(12):
         history.append({"role": "user", "content": f"question {i} " + "word " * 20})

@@ -20,8 +20,12 @@ import json
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import asdict, fields
+from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 from tokenmizer.graph_memory.filelock import LockUnavailable, session_lock
 from tokenmizer.graph_memory.types import (
@@ -269,17 +273,43 @@ def init_db(graph: GraphMemory) -> None:
         conn.close()
 
 
-# session_id -> monotonic time it was deleted in this process. A graph
-# object created before that time is an orphan of the deleted session (a
-# background extraction captured it, or it was evicted and is still held)
-# and must not write the session back; one created after it is a new
-# session that happens to reuse the id.
-_DELETED_AT: dict[str, float] = {}
+class _SessionMarker:
+    def __init__(self) -> None:
+        self.generation = 0
+        self.deleted_before = 0
+
+
+# Live graphs hold the marker. The registry drops it when those graphs are gone.
+_SESSION_MARKERS: WeakValueDictionary[tuple[Path, str], _SessionMarker] = WeakValueDictionary()
+_SESSION_MARKERS_LOCK = Lock()
+
+
+def session_deletion_marker(db_path: Path, session_id: str) -> tuple[_SessionMarker, int]:
+    key = db_path.resolve(), session_id
+    with _SESSION_MARKERS_LOCK:
+        marker = _SESSION_MARKERS.get(key)
+        if marker is None:
+            marker = _SessionMarker()
+            _SESSION_MARKERS[key] = marker
+        return marker, marker.generation
 
 
 def _orphaned(graph: GraphMemory) -> bool:
-    t = _DELETED_AT.get(graph.session_id)
-    return t is not None and getattr(graph, "_created_at", 0.0) <= t
+    return graph._deletion_generation < graph._deletion_marker.deleted_before
+
+
+_TRANSITION_INSERT = """INTO decision_transitions
+    (id, session_id, from_decision_id, to_decision_id,
+     from_label, to_label, trigger, reason, evidence, confidence_delta, timestamp)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)"""
+
+
+def _transition_values(t: DecisionTransition) -> tuple:
+    return (
+        t.id, t.session_id, t.from_decision_id, t.to_decision_id,
+        t.from_label, t.to_label, t.trigger, t.reason, t.evidence,
+        t.confidence_delta, t.timestamp,
+    )
 
 
 def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
@@ -289,16 +319,7 @@ def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
     try:
         conn = graph._db_connect()
         try:
-            conn.execute(
-                """INSERT OR REPLACE INTO decision_transitions
-                   (id, session_id, from_decision_id, to_decision_id,
-                    from_label, to_label, trigger, reason, evidence,
-                    confidence_delta, timestamp)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (t.id, t.session_id, t.from_decision_id, t.to_decision_id,
-                 t.from_label, t.to_label, t.trigger, t.reason,
-                 t.evidence, t.confidence_delta, t.timestamp),
-            )
+            conn.execute("INSERT OR REPLACE " + _TRANSITION_INSERT, _transition_values(t))
             conn.commit()
         finally:
             conn.close()
@@ -382,18 +403,22 @@ def restore_pruned(graph: GraphMemory, node_id: str) -> bool:
 
 
 def delete_session_rows(storage_dir, session_id: str) -> int:
-    """Delete every graph row of one session. Returns nodes deleted.
-
-    Marks the session deleted first (see _orphaned), so a graph object that
-    predates this cannot write it back, and runs under the same
-    cross-process lock as a write so it cannot interleave with one."""
-    from pathlib import Path
+    """Delete the session and invalidate existing graphs after the deletion succeeds."""
     db = Path(storage_dir) / "graph_memory.db"
-    _DELETED_AT[session_id] = time.monotonic()
-    if not db.exists():
-        return 0
+    key = db.resolve(), session_id
     with session_lock(db.parent, session_id):
-        return _delete_rows(db, session_id)
+        with _SESSION_MARKERS_LOCK:
+            marker = _SESSION_MARKERS.get(key)
+            if marker is not None:
+                # Graphs opened during the delete belong to the next generation.
+                marker.generation += 1
+                generation = marker.generation
+
+        deleted = _delete_rows(db, session_id) if db.exists() else 0
+        if marker is not None:
+            # Keep both generations writable if deletion raised.
+            marker.deleted_before = generation
+        return deleted
 
 
 def _delete_rows(db, session_id: str) -> int:
@@ -491,8 +516,8 @@ def get_transitions(graph: GraphMemory) -> list[DecisionTransition]:
     return sorted(graph._transitions, key=lambda t: t.timestamp, reverse=True)
 
 
-def load_transitions(graph: GraphMemory) -> None:
-    """Load transitions from SQLite into memory."""
+def read_transitions(graph: GraphMemory) -> list[DecisionTransition] | None:
+    """Read this session's saved transitions without modifying the graph."""
     try:
         conn = graph._db_connect()
         try:
@@ -503,31 +528,32 @@ def load_transitions(graph: GraphMemory) -> None:
                 "FROM decision_transitions WHERE session_id=?",
                 (graph.session_id,),
             ).fetchall()
-            graph._transitions = [
-                DecisionTransition(
-                    id=r[0], session_id=r[1],
-                    from_decision_id=r[2], to_decision_id=r[3],
-                    from_label=r[4], to_label=r[5],
-                    trigger=r[6], reason=r[7], evidence=r[8],
-                    confidence_delta=r[9], timestamp=r[10],
-                )
-                for r in rows
-            ]
         finally:
             conn.close()
+        return [
+            DecisionTransition(
+                id=r[0], session_id=r[1],
+                from_decision_id=r[2], to_decision_id=r[3],
+                from_label=r[4], to_label=r[5],
+                trigger=r[6], reason=r[7], evidence=r[8],
+                confidence_delta=r[9], timestamp=r[10],
+            )
+            for r in rows
+        ]
     except Exception as e:
-        # Distinguish the benign first-run case (table not created yet,
-        # debug) from real failures such as corruption or schema
-        # mismatch, which must be visible at default log levels.
-        if "no such table" in str(e).lower():
-            logger.debug(f"Transition load skipped (first run, table not "
-                         f"created yet): {e}")
-        else:
-            logger.warning(f"Transition load FAILED for session "
-                           f"{graph.session_id} — decision supersession "
-                           f"history unavailable this session: "
-                           f"{type(e).__name__}: {e}")
-        graph._transitions = []
+        if isinstance(e, sqlite3.OperationalError) and str(e).lower() == "no such table: decision_transitions":
+            logger.debug(f"Transition load skipped (first run, table not created yet): {e}")
+            return []
+        logger.warning(f"Transition load FAILED for session {graph.session_id}: {type(e).__name__}: {e}")
+        return None
+
+
+def load_transitions(graph: GraphMemory) -> None:
+    """Load decision history without discarding existing transitions on failure."""
+    transitions = read_transitions(graph)
+    graph._transitions_load_failed = transitions is None
+    if transitions is not None:
+        graph._transitions = transitions
 
 
 _NODE_FIELDS = tuple(f.name for f in fields(MemoryNode))
@@ -553,6 +579,29 @@ def _serialize_state(graph: GraphMemory) -> tuple[dict, dict]:
         for e in graph._edges
     }
     return nodes, edges
+
+
+def insert_new_session(graph: GraphMemory) -> None:
+    """Write an imported graph and its decision history in one transaction."""
+    nodes, edges = _serialize_state(graph)
+    sid, now = graph.session_id, time.time()
+    # Plain INSERTs protect existing sessions. Import never reconciles or
+    # overwrites a live graph, even if a generated session ID collides.
+    with closing(graph._db_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO graph_meta (session_id, processed_hashes, schema_version, updated_at, version) "
+            "VALUES (?, '[]', ?, ?, 1)",
+            (sid, SCHEMA_VERSION, now),
+        )
+        conn.executemany(
+            "INSERT INTO graph_nodes (session_id, node_id, data_json, updated_at) VALUES (?,?,?,?)",
+            ((sid, key, data, now) for key, data in nodes.items()),
+        )
+        conn.executemany(
+            "INSERT INTO graph_edges (session_id, edge_key, data_json, updated_at) VALUES (?,?,?,?)",
+            ((sid, key, data, now) for key, data in edges.items()),
+        )
+        conn.executemany("INSERT " + _TRANSITION_INSERT, map(_transition_values, graph._transitions))
 
 
 def persist(graph: GraphMemory, force: bool = False) -> bool:
@@ -612,6 +661,8 @@ def persist(graph: GraphMemory, force: bool = False) -> bool:
     try:
         with session_lock(graph._db_path.parent, graph.session_id,
                           timeout=LOCK_TIMEOUT_SECONDS) as locked:
+            if _orphaned(graph):
+                return True  # Deletion may have finished while this write waited.
             # Serialise INSIDE the lock and AFTER reconciliation:
             # reconciliation can drop nodes this instance was holding
             # stale, and serialising beforehand would write them back.

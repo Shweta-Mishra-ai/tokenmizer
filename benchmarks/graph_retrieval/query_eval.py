@@ -89,12 +89,16 @@ CASES: list[tuple[str, str, str]] = [
 # never mentions experiment tracking at all.
 
 
-def _build(session: str, storage_dir: str) -> GraphMemory | None:
+def _build(session: str, storage_dir: str, *, semantic: bool) -> GraphMemory | None:
     path = CORPUS / f"{session}.json"
     if not path.exists():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
-    graph = GraphMemory(session_id=f"queryeval-{session}", storage_dir=storage_dir)
+    graph = GraphMemory(
+        session_id=f"queryeval-{session}",
+        storage_dir=storage_dir,
+        semantic_retrieval=semantic,
+    )
     graph.extract_from_messages(data["messages"], incremental=False)
     return graph
 
@@ -122,7 +126,7 @@ def validate_grounding() -> list[str]:
     return broken
 
 
-def run(top_k: int = 6) -> float:
+def run(top_k: int = 6, *, semantic: bool = False) -> float:
     import tempfile
 
     broken = validate_grounding()
@@ -139,7 +143,7 @@ def run(top_k: int = 6) -> float:
     print(f"GraphMemory.query() — recall@{top_k} on paraphrased questions\n")
     for session, question, expected in CASES:
         if session not in graphs:
-            graphs[session] = _build(session, storage)
+            graphs[session] = _build(session, storage, semantic=semantic)
         graph = graphs[session]
         if graph is None:
             continue
@@ -163,8 +167,11 @@ def run(top_k: int = 6) -> float:
 
 
 if __name__ == "__main__":
-    if "--semantic" in sys.argv:
-        from tokenmizer.config.settings import get_settings
-        get_settings().graph_checkpoint.semantic_retrieval = True
-        print("(semantic retrieval enabled)\n")
-    run()
+    semantic = "--semantic" in sys.argv
+    if semantic:
+        from tokenmizer.semantic_cache.cache import EmbeddingEngine
+
+        if not EmbeddingEngine.get().available:
+            raise SystemExit("Semantic retrieval benchmark could not load the embedding model.")
+        print("(semantic retrieval enabled: embedding model loaded)\n")
+    run(semantic=semantic)

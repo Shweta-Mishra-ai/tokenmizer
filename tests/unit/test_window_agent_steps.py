@@ -447,8 +447,12 @@ def test_chat_gets_no_index(graph):
 def test_the_index_survives_a_held_cut(graph):
     """It is part of the frozen bridge: built at the cut and reused, so it
     costs once per cut and the provider's cache serves it after."""
+    # Cut whenever over budget: this is about what a held cut carries, not
+    # when a cut pays for itself (with tiktoken's counts this session is
+    # under the payback ratio and would not be cut at all).
     window = SmartMessageWindow(token_budget=4000, protect_recent=8,
-                                max_tail_tokens=16000, tool_index_tokens=800)
+                                max_tail_tokens=16000, tool_index_tokens=800,
+                                payback_ratio=0)
     conv = _session_with_paths(steps=14)
     first, _ = window.apply(conv, graph, stable=True)
     second, _ = window.apply(conv + _step(14), graph, stable=True)

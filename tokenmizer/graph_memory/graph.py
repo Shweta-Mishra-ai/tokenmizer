@@ -375,6 +375,7 @@ class GraphMemory:
         # destroyed — persisting from this instance would overwrite a good
         # row with an empty one, so _persist() refuses while this is set.
         self._load_failed = False
+        self._transitions_load_failed = False
         # Dirty-tracking for _persist() — see that method's docstring.
         # Starts True so the first persist() call after construction always
         # writes; cleared only after a confirmed successful write.
@@ -402,10 +403,12 @@ class GraphMemory:
         # True if this session's data came from the v1 blob table and is
         # awaiting its first per-row write.
         self._migrated_from_blob = False
-        # Compared with persistence._DELETED_AT: an object older than its
-        # session's deletion is an orphan and does not write.
-        self._created_at = time.monotonic()
+        from tokenmizer.graph_memory.persistence import session_deletion_marker
+
         self._db_path = Path(storage_dir) / "graph_memory.db"
+        self._deletion_marker, self._deletion_generation = session_deletion_marker(
+            self._db_path, session_id
+        )
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._safe_init_db()
         self._load()

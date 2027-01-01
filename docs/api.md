@@ -12,7 +12,8 @@ Every HTTP endpoint, every CLI command, and the MCP tools. The endpoint table is
 | `/api/resume/{id}` | GET | Resume context. Built live from the graph whenever it is newer than the latest checkpoint (or there is none) — `source: "live_graph"` — else from the checkpoint. 404 only when both are empty |
 | `/api/checkpoint` | POST | Manual checkpoint. Optional JSON body `{"messages": [{role, content}, ...]}` is extracted into the graph first, so a checkpoint made outside the proxy (MCP tool, CLI) populates the session |
 | `/api/analyze` | POST | File → token-budgeted digest (CSV/JSON/PDF/Excel/logs/code) |
-| `/api/checkpoints/{id}` | GET | List a session's checkpoints |
+| `/api/checkpoints/{id}` | GET | List a session's checkpoints as a JSON array. See checkpoint read status below |
+| `/api/checkpoints/{id}/diff` | GET | Compare the two latest saved checkpoints by default. Pass `?from_checkpoint_id=<id>` to compare an earlier checkpoint in the same session with the latest. Returns both checkpoint IDs, added and removed nodes, and status changes with labels. Returns 404 if the requested pair does not exist. |
 | `/api/graph/{id}/viz` | GET | Graph as D3-compatible JSON |
 | `/api/graph/{id}/history` | GET | Graph state at a point in time |
 | `/api/graph/{id}/transitions` | GET | Decision transitions, newest first |
@@ -23,17 +24,29 @@ Every HTTP endpoint, every CLI command, and the MCP tools. The endpoint table is
 | `/api/decision/invalidate` | POST | Mark decision as invalid |
 | `/api/sessions` | GET | The caller's sessions with node counts, last activity and a link to each graph page. Scoped by ownership: one API key never sees another's sessions |
 | `/api/session/{session_id}` | DELETE | Delete everything stored for the session: graph, cold storage, transitions, checkpoints, archived turns, cached answers and the ownership record. Owner only (anyone else gets 404). Analytics keep the request counts with the session id cleared. `tokenmizer forget <session>` calls it |
+| `/api/session/{session_id}/export` | GET | Export the owner's live graph and decision history as versioned JSON. Includes node status and relationships. Returns 503 if graph data or decision history cannot be read. Excludes archived transcripts, pruned nodes, checkpoint snapshots, and cached responses. |
+| `/api/sessions/import` | POST | Send the exported JSON as the request body. Returns 201 with a new session ID owned by the caller. Use that ID with `/api/resume/{id}`. Import normalizes node IDs and validates fields and relationships. It accepts up to twice the configured node capacity and up to 2,000 transitions. Transition labels are limited to 120 characters and trigger, reason, and evidence to 300 each. Node and transition timestamps cannot be in the future. Invalid bundles return 422. |
 | `/api/session/{session_id}/archive` | GET | Turns windowing stopped sending, kept verbatim. `?q=` returns the best matches; without it, only the count |
 | `/api/graph/{session_id}/pruned` | GET | Nodes moved to cold storage when the session passed `graph_checkpoint.max_nodes` |
 | `/api/graph/{session_id}/restore` | POST | `?node_id=` puts one pruned node back into the live graph |
 | `/api/graph/{id}` | GET | Session graph stats |
 | `/api/graph/{id}/html` | GET | **Interactive graph page** — nodes grouped and colored by detected community with a toggleable community panel, click-to-inspect node detail, decision-history timeline, supersession arcs, search, fit/zoom/pan, PNG export; an empty graph explains why. Zero external dependencies (works offline) |
 | `/api/graph/{id}/why?q=` | GET | **Reasoning:** causal chain behind a decision (old → new with trigger/reason/evidence) |
-| `/api/graph/{id}/reasoning` | GET | **Reasoning view:** active decisions by topic, recent changes, consistency audit |
+| `/api/graph/{id}/impact?q=&depth=` | GET | Direct connections at depth 1 (default). Depth 2 also returns one path of two typed edges per additional destination from each match. Both depths exclude pruned nodes, including in the Python SDK. Responses include up to 50 matches, 200 direct connections, and 200 paths, with `truncated: true` when any result was omitted due to a cap. Returns 503 when graph memory cannot be read. |
+| `/api/graph/{id}/reasoning` | GET | **Reasoning view:** active decisions by topic, recent changes, consistency audit with a read-only suggestion to review the newer of two conflicting active decisions when both timestamps are valid and in the past or present. Retries a failed decision-history read and returns 503 if the data remains unavailable. |
 | `/api/ontology` | GET | Machine-readable graph ontology (types, relations, status state machine) |
 | `/api/stats` | GET | Token savings analytics. With several `api_keys`, only the caller's own sessions |
 | `/health` | GET | Liveness AND durability. `status` is `degraded`, not `ok`, when a write has failed, a session's stored graph could not be read, storage is not durable, or memory was displaced by corruption recovery; the counters behind it are in the body. No API key required |
 | `/docs` | GET | Swagger UI |
+
+### Checkpoint read status
+
+`X-TokenMizer-Checkpoint-Read-Status: unavailable` signals that a
+checkpoint read failed for this request. The checkpoint list still returns a
+JSON array. An empty array without the header means the read found no
+checkpoints. Resume still serves the live graph when it can and includes the
+header. If it cannot serve a live graph after a failed read, it returns 503.
+Responses marked unavailable include `Cache-Control: no-store`.
 
 ### Tool calling
 

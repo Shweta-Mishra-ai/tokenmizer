@@ -30,13 +30,23 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from copy import copy
+from dataclasses import replace
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from tokenmizer.api import app as app_module
+from tokenmizer.core.errors import CheckpointReadError
 from tokenmizer.core.tokenizer import count_tokens
+from tokenmizer.graph_memory.persistence import delete_session_rows, read_transitions
+from tokenmizer.graph_memory.portability import (
+    SessionImportError,
+    SessionMemory,
+    export_session_memory,
+    import_session_memory,
+)
 from tokenmizer.security.auth import verify_api_key
 from tokenmizer.security.ownership import (
     DEV_PRINCIPAL,
@@ -48,6 +58,11 @@ from tokenmizer.security.redaction import redact_messages
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_CHECKPOINT_UNAVAILABLE_HEADERS = {
+    app_module.CHECKPOINT_READ_STATUS_HEADER: "unavailable",
+    "Cache-Control": "no-store",
+}
 
 
 @asynccontextmanager
@@ -350,6 +365,20 @@ async def get_graph_why(session_id: str, q: str):
         return why(graph, q)
 
 
+@router.get("/api/graph/{session_id}/impact", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
+async def get_graph_impact(session_id: str, q: str, depth: int = Query(1, ge=1, le=2)):
+    """Read the links and optional two-hop paths for matching session memory."""
+    from tokenmizer.graph_memory.reasoning import impact_from_state
+    async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        # Read a stable copy before running embedding lookup and traversal in a worker.
+        nodes = {node_id: replace(node) for node_id, node in graph._nodes.items() if not node._evicted}
+        edges = [replace(edge) for edge in graph._edges
+                 if edge.source_id in nodes and edge.target_id in nodes]
+    return await asyncio.to_thread(impact_from_state, nodes, edges, q, depth=depth)
+
+
 @router.get("/api/graph/{session_id}/reasoning", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
 async def get_graph_reasoning(session_id: str):
     """Full reasoning view over session memory: active decisions, recent
@@ -357,6 +386,18 @@ async def get_graph_reasoning(session_id: str):
     consistency audit (contradictions, missing/dangling transitions)."""
     from tokenmizer.graph_memory.reasoning import summarize_reasoning
     async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        if getattr(graph, "_transitions_load_failed", False):
+            # Retry on a copy so a failed or cancelled read cannot clear live history.
+            retry = copy(graph)
+            await asyncio.to_thread(retry._load_transitions)
+            if getattr(retry, "_transitions_load_failed", False):
+                raise HTTPException(status_code=503, detail="Session decision history could not be read.")
+            transitions = {t.id: t for t in retry._transitions}
+            transitions.update((t.id, t) for t in graph._transitions)
+            graph._transitions = list(transitions.values())
+            vars(graph)["_transitions_load_failed"] = False
         return summarize_reasoning(graph)
 
 
@@ -527,8 +568,29 @@ async def list_sessions(request: Request, limit: int = 100):
 
 
 @router.get("/api/checkpoints/{session_id}", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
-async def list_checkpoints(session_id: str):
-    return app_module._checkpoint_mgr.list_checkpoints(session_id)
+async def list_checkpoints(session_id: str, response: Response):
+    try:
+        return app_module._checkpoint_mgr.list_checkpoints(session_id, raise_on_error=True)
+    except CheckpointReadError:
+        response.headers.update(_CHECKPOINT_UNAVAILABLE_HEADERS)
+        return []
+
+
+@router.get(
+    "/api/checkpoints/{session_id}/diff",
+    dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)],
+)
+def get_checkpoint_diff(session_id: str, from_checkpoint_id: str | None = None):
+    """Show what changed from an earlier checkpoint to the session's latest saved checkpoint."""
+    diff = app_module._checkpoint_mgr.get_latest_diff(session_id, from_checkpoint_id=from_checkpoint_id)
+    if diff is None:
+        detail = (
+            "Two saved checkpoints are required."
+            if from_checkpoint_id is None
+            else "No earlier checkpoint with that ID exists in this session."
+        )
+        raise HTTPException(status_code=404, detail=detail)
+    return diff
 
 
 _INVALIDATE_MIN_LABEL_LEN = 3  # matches validator.py's own noise-pattern floor (<=3 chars = noise)
@@ -659,6 +721,65 @@ async def delete_session(session_id: str):
     return {"session_id": session_id, "deleted": removed}
 
 
+@router.get("/api/session/{session_id}/export", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
+async def export_session(session_id: str) -> SessionMemory:
+    """Export the session's live graph and decision history as JSON."""
+    async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        transitions = graph.get_transitions()
+        if graph._transitions_load_failed:
+            saved = await asyncio.to_thread(read_transitions, graph)
+            if saved is None:
+                raise HTTPException(status_code=503, detail="Session decision history could not be read.")
+            # This is an export view. A live transition may not have reached SQLite yet.
+            by_id = {transition.id: transition for transition in saved}
+            by_id.update((transition.id, transition) for transition in transitions)
+            transitions = sorted(by_id.values(), key=lambda transition: transition.timestamp, reverse=True)
+        bundle = export_session_memory(graph, transitions=transitions)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="No graph memory to export in this session.")
+    return bundle
+
+
+def _save_imported_session(bundle: SessionMemory, principal: str) -> str:
+    session_id = f"import-{uuid.uuid4().hex}"
+    graph = app_module._new_graph(session_id)
+    import_session_memory(graph, bundle)
+    # Publish the session to the caller only after the entire graph is durable.
+    try:
+        if app_module._ownership.claim(session_id, principal) != principal:
+            raise OwnershipUnavailable("Could not claim the imported session.")
+    except OwnershipUnavailable:
+        # A claim can commit before its readback fails. Attempt both
+        # cleanups independently and keep the original ownership error.
+        try:
+            delete_session_rows(graph._db_path.parent, session_id)
+        except Exception:
+            logger.exception("Could not remove graph rows for failed import %s", session_id)
+        try:
+            app_module._ownership.release(session_id, principal=principal)
+        except Exception:
+            logger.exception("Could not release ownership for failed import %s", session_id)
+        raise
+    return session_id
+
+
+@router.post("/api/sessions/import", status_code=201, dependencies=[Depends(verify_api_key), Depends(app_module._check_rate_limit)])
+async def import_session(request: Request, bundle: SessionMemory):
+    """Import a graph into a new session owned by the authenticated caller."""
+    try:
+        session_id = await asyncio.to_thread(_save_imported_session, bundle, request.state.principal)
+    except SessionImportError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except OwnershipUnavailable as e:
+        logger.error("Session import ownership failed: %s", e)
+        raise HTTPException(status_code=503, detail="Session ownership state unavailable.") from e
+    except Exception as e:
+        raise _internal_error("Session import failed", e) from e
+    return {"session_id": session_id}
+
+
 @router.get("/api/session/{session_id}/archive", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
 async def search_archive(session_id: str, q: str = "", limit: int = 5):
     """Turns windowing stopped sending, verbatim. With `q`, the ones that
@@ -705,7 +826,7 @@ def _live_resume(graph, level: str, next_action: str = "") -> str:
 
 
 @router.get("/api/resume/{session_id}", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
-async def get_resume(session_id: str, level: str = "standard"):
+async def get_resume(session_id: str, response: Response, level: str = "standard"):
     """Get resume context for a session. level: critical | standard | full
 
     Source of truth is the graph, not the checkpoint table. A checkpoint is
@@ -731,11 +852,23 @@ async def get_resume(session_id: str, level: str = "standard"):
     try:
         if level not in ("critical", "standard", "full"):
             level = "standard"
-        ckpt = app_module._checkpoint_mgr.get_latest(session_id)
+        checkpoint_read_failed = False
+        try:
+            ckpt = app_module._checkpoint_mgr.get_latest(session_id, raise_on_error=True)
+        except CheckpointReadError:
+            checkpoint_read_failed = True
+            ckpt = None
+
         async with _locked_graph(session_id) as graph:
             live_nodes = [n for n in graph._nodes.values() if not n._evicted]
 
             if not ckpt and not live_nodes:
+                if checkpoint_read_failed:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Checkpoint history is temporarily unavailable.",
+                        headers=_CHECKPOINT_UNAVAILABLE_HEADERS,
+                    )
                 raise HTTPException(
                     status_code=404,
                     detail="No checkpoint found for session, and its graph memory is "
@@ -762,6 +895,8 @@ async def get_resume(session_id: str, level: str = "standard"):
                 }
                 text = resume_map.get(level, ckpt.resume_standard)
                 source = "checkpoint"
+            if checkpoint_read_failed:
+                response.headers.update(_CHECKPOINT_UNAVAILABLE_HEADERS)
             return {
                 "session_id": session_id,
                 "checkpoint_id": ckpt.checkpoint_id if ckpt else None,

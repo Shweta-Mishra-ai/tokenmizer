@@ -20,7 +20,8 @@ stored locally under
 
 By default every verification command runs. Use --reuse for repeatable
 checks whose inputs can be fingerprinted. A cached pass requires the same
-command, workspace contents, child-process environment, and executable bytes.
+command, workspace contents, effective Git settings, child-process environment,
+and executable bytes.
 Use --input PATH for each additional input file outside Git, such as a
 toolchain lockfile. Changes during a run prevent its pass from being reused.
 Run checks directly when their result depends on inputs the wrapper cannot
@@ -55,3 +56,7 @@ Wrap docker exec -w /testbed CONTAINER ant TARGET with tokenmizer verify
 when the workspace is on the host. Load tokenmizer verification-context in
 the new session and retry the same recorded command after resolving its
 blocker. This example verifies a restart on one real task.
+
+---
+
+[← Back to the README](../README.md)

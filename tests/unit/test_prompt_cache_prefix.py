@@ -167,7 +167,9 @@ def test_the_sliding_window_is_what_broke_the_prefix(graph):
 
 
 def test_recuts_when_the_verbatim_tail_outgrows_the_budget(graph):
-    window = SmartMessageWindow(token_budget=400, protect_recent=4)
+    # The re-cut mechanics alone; whether a cut pays for itself is
+    # test_a_cut_waits_until_it_pays_for_itself.
+    window = SmartMessageWindow(token_budget=400, protect_recent=4, payback_ratio=0)
     history = _session(12)
     first = _ask(window, graph, history, stable=True)
     history += _session(30)[24:]            # a lot more conversation
@@ -183,7 +185,7 @@ def test_recuts_when_the_client_edits_history(graph, monkeypatch):
     """The frozen bridge describes the turns it replaced. If those turns
     are no longer the ones the request starts with, it no longer applies
     and must be rebuilt rather than reused."""
-    window = SmartMessageWindow(token_budget=400, protect_recent=4)
+    window = SmartMessageWindow(token_budget=400, protect_recent=4, payback_ratio=0)
     history = _session(12)
     builds = []
     original = graph.to_context_block
@@ -316,3 +318,51 @@ def test_simulator_misses_when_an_earlier_byte_changes():
     cache = _sim()
     cache.bill("system v1", _mark_history_cacheable(_turns(3)))
     assert cache.bill("system v2", _mark_history_cacheable(_turns(5)))["read"] == 0
+
+
+# ── A cut must pay for itself under prompt caching ───────────────────────────
+
+def test_a_cut_waits_until_it_pays_for_itself(graph):
+    """Cutting a history only slightly over budget forces a 1.25x rewrite
+    that the 0.1x reads it saves take dozens of requests to repay: on
+    replayed agent sessions the proxy cost a third more than a client
+    caching on its own. Under stable windowing a cut is made only when the
+    history is payback_ratio times what the cut leaves."""
+    from tokenmizer.core.tokenizer import count_messages_tokens
+    history = _session(12)
+    eager = SmartMessageWindow(token_budget=400, protect_recent=4, payback_ratio=0)
+    assert count_messages_tokens(_ask(eager, graph, history, stable=True)) \
+        < count_messages_tokens(history)
+    patient = SmartMessageWindow(token_budget=400, protect_recent=4, payback_ratio=1000)
+    assert _ask(patient, graph, history, stable=True) == history + [
+        {"role": "user", "content": "next?"}]
+
+
+def test_an_outgrown_cut_is_kept_while_a_new_one_would_not_pay(graph):
+    """Past its limit, a held cut is still kept (and still smaller than the
+    full history) when a fresh cut would not repay its rewrite."""
+    from tokenmizer.core.tokenizer import count_messages_tokens
+    window = SmartMessageWindow(token_budget=400, protect_recent=4, payback_ratio=0)
+    first = _ask(window, graph, _session(12), stable=True)
+    window.payback_ratio = 1000
+    longer = _session(12) + _session(30)[24:]
+    later = _ask(window, graph, longer, stable=True)
+    # Everything up to the new turns is byte-identical: the provider reads it.
+    assert later[:len(first) - 1] == first[:-1], "the cached prefix was rewritten"
+    assert count_messages_tokens(later) < count_messages_tokens(longer)
+
+
+def test_a_session_whose_cuts_do_not_last_gets_the_agent_limit(graph):
+    """An agent that returns tool output as user turns has no tool role, so
+    it was windowed like chat and re-cut every two or three requests. A
+    held cut outgrown after fewer than four requests marks the session
+    fast-growing, and it gets the agent-loop ceiling from then on."""
+    window = SmartMessageWindow(token_budget=400, protect_recent=4,
+                                max_tail_tokens=100_000, payback_ratio=0)
+    sid = graph.session_id
+    history = _session(12)
+    _ask(window, graph, history, stable=True)
+    assert not window._agent_like(history, sid)
+    _ask(window, graph, history + _session(30)[24:], stable=True)   # outgrown at once
+    assert window._agent_like(history, sid)
+    assert window._tail_limit(history, sid) == 100_000

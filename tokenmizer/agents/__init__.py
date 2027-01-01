@@ -221,11 +221,10 @@ class Memory:
         from tokenmizer.graph_memory.reasoning import why
         return why(self._graph, query)
 
-    def impact(self, query: str) -> dict:
-        """What is connected to a memory — the files a decision touches, the
-        tasks an error blocks."""
+    def impact(self, query: str, *, depth: int = 1) -> dict:
+        """Show direct connections and optionally two-hop evidence paths."""
         from tokenmizer.graph_memory.reasoning import impact
-        return impact(self._graph, query)
+        return impact(self._graph, query, depth=depth)
 
     def stats(self) -> dict:
         return self._graph.stats()

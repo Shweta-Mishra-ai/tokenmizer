@@ -60,10 +60,11 @@ def _git(cwd: Path, *args: str) -> bytes:
 
 
 def _source(cwd: Path) -> str | None:
-    """Hash actual worktree bytes, staged entries, and the base revision."""
+    """Hash worktree bytes, staged entries, the base revision, and Git settings."""
     try:
         root = Path(os.fsdecode(_git(cwd, "rev-parse", "--show-toplevel").strip()))
         digest = hashlib.sha256(_git(cwd, "rev-parse", "HEAD"))
+        digest.update(_git(cwd, "config", "--null", "--list", "--includes"))
         digest.update(_git(root, "ls-files", "--stage", "-z"))
         listing = _git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
         for name in sorted(set(listing.split(b"\0")) - {b""}):
@@ -149,18 +150,25 @@ def run_verification(
         print(tail[-1], file=sys.stderr)
         exit_code = 127
     else:
-        with subprocess.Popen(
-            [executable, *argv[1:]], cwd=cwd, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace",
-        ) as process:
-            assert process.stdout is not None
-            for line in process.stdout:
-                print(line, end="", flush=True)
-                tail.append(_display(line, secrets).strip()[-1500:])
-            exit_code = process.wait()
-        if exit_code < 0:
-            exit_code = 128 - exit_code
+        try:
+            process = subprocess.Popen(
+                [executable, *argv[1:]], cwd=cwd, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+            )
+        except OSError as exc:
+            tail.append(_display(f"Could not launch executable: {exc}", secrets))
+            print(tail[-1], file=sys.stderr)
+            exit_code = 126
+        else:
+            with process:
+                assert process.stdout is not None
+                for line in process.stdout:
+                    print(line, end="", flush=True)
+                    tail.append(_display(line, secrets).strip()[-1500:])
+                exit_code = process.wait()
+            if exit_code < 0:
+                exit_code = 128 - exit_code
 
     fingerprint = None
     if exit_code == 0 and executable is not None:

@@ -92,9 +92,9 @@ cache marker, per-model minimum, reads at 0.1x the input price, writes at
 | Turns | History | Client alone, no caching | Client caching its own history | Through TokenMizer |
 |---:|---:|---:|---:|---:|
 | 10 | 462 | 2,333 | 2,333 | 2,333 (level / level) |
-| 40 | 2,057 | 41,556 | 14,745 | 15,108 (**64% less** / 2.5% more) |
-| 150 | 7,967 | 596,900 | 77,998 | 62,355 (**90% less** / **20% less**) |
-| 300 | 16,040 | 2,399,067 | 268,767 | 131,778 (**95% less** / **51% less**) |
+| 40 | 2,057 | 41,556 | 14,745 | 14,745 (**65% less** / same) |
+| 150 | 7,967 | 596,900 | 77,998 | 61,690 (**90% less** / **21% less**) |
+| 300 | 16,040 | 2,399,067 | 268,767 | 130,075 (**95% less** / **52% less**) |
 
 The two percentages are against the two client columns. Where the saving
 comes from: below about 4,000 tokens of history, prompt caching — the
@@ -102,14 +102,36 @@ proxy marks the history cacheable and keeps every earlier byte of the
 request identical; above it, windowing, with the cut held still between
 cuts so the windowed history is cached too.
 
-**Short sessions now go upstream exactly as sent.** The brevity
-instruction is left out until a conversation reaches
-`terse_output.min_conversation_tokens` (1,500). The 2.5% at 40 turns is
-that instruction once it switches on: it is then appended after the
-history, not to the system prompt, because changing the cached prefix
-mid-session made the provider re-write the whole history (that alone was
-+10% at 40 turns). It exists to shorten what the model writes back, which
-this benchmark cannot see; `terse_output.enabled: false` removes it.
+**A session goes upstream exactly as sent until windowing first trims
+it.** The brevity instruction waits for that cut
+(`terse_output.wait_for_windowing`, on by default): before it the proxy
+saves nothing on input, so the instruction's ~26 tokens per request were
+pure overhead (+2.5% at 40 turns when it switched on at 1,500 tokens).
+After the cut it is appended after the history, not to the system prompt,
+because changing the cached prefix mid-session made the provider re-write
+the whole history (that alone was +10% at 40 turns). It exists to shorten
+what the model writes back, which this benchmark cannot see.
+
+Every length from 2 to 300 turns, against a self-caching client: 0.0% up
+to 40 turns, then 1.7% less at 50, 3.1% at 60, 4.1% at 70, 5.5% at 80,
+7.3% at 100, 20.9% at 150, 33.4% at 200 and 51.6% at 300: never more.
+With the instruction on its size threshold alone, the same lengths were
+1.1% more at 30, 2.5% at 40, 1.6% at 50, 0.7% at 60 and 5.0% at 70.
+
+**Real agent traffic.** The chat replay above has ~28-token turns.
+`benchmarks/realworld/cost_replay.py` in tokenmizer-research replays real
+SWE-bench agent sessions (SWE-agent and OpenHands) through the proxy the
+same way. On 40 development-split sessions (1,296 requests) the proxy
+first cost **23.6% more** than a self-caching client: agents that return
+tool output as user turns were windowed like chat and re-cut every two
+or three requests, and a cut was made even when the history was barely
+over budget, so every cut rewrote the cached prefix at 1.25x and was
+never repaid. A held cut outgrown within four requests now gives the
+session the agent-loop ceiling, and under prompt caching a cut is made
+only when the history is at least four times what it leaves
+(`SmartMessageWindow._worth_cutting`). Same sessions after: **19.5% less**
+than a self-caching client [13.6, 23.6], with 96.2% of what the agent used
+next still in the request (90.6% before).
 
 Three things were fixed to get here, each measured with this runner:
 
