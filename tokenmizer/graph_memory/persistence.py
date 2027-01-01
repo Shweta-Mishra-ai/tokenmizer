@@ -20,6 +20,7 @@ import json
 import logging
 import sqlite3
 import time
+from contextlib import closing
 from dataclasses import asdict, fields
 from pathlib import Path
 from threading import Lock
@@ -297,6 +298,20 @@ def _orphaned(graph: GraphMemory) -> bool:
     return graph._deletion_generation < graph._deletion_marker.deleted_before
 
 
+_TRANSITION_INSERT = """INTO decision_transitions
+    (id, session_id, from_decision_id, to_decision_id,
+     from_label, to_label, trigger, reason, evidence, confidence_delta, timestamp)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)"""
+
+
+def _transition_values(t: DecisionTransition) -> tuple:
+    return (
+        t.id, t.session_id, t.from_decision_id, t.to_decision_id,
+        t.from_label, t.to_label, t.trigger, t.reason, t.evidence,
+        t.confidence_delta, t.timestamp,
+    )
+
+
 def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
     """Persist a single DecisionTransition to its own SQLite table."""
     if _orphaned(graph):
@@ -304,16 +319,7 @@ def persist_transition(graph: GraphMemory, t: DecisionTransition) -> None:
     try:
         conn = graph._db_connect()
         try:
-            conn.execute(
-                """INSERT OR REPLACE INTO decision_transitions
-                   (id, session_id, from_decision_id, to_decision_id,
-                    from_label, to_label, trigger, reason, evidence,
-                    confidence_delta, timestamp)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                (t.id, t.session_id, t.from_decision_id, t.to_decision_id,
-                 t.from_label, t.to_label, t.trigger, t.reason,
-                 t.evidence, t.confidence_delta, t.timestamp),
-            )
+            conn.execute("INSERT OR REPLACE " + _TRANSITION_INSERT, _transition_values(t))
             conn.commit()
         finally:
             conn.close()
@@ -510,8 +516,8 @@ def get_transitions(graph: GraphMemory) -> list[DecisionTransition]:
     return sorted(graph._transitions, key=lambda t: t.timestamp, reverse=True)
 
 
-def load_transitions(graph: GraphMemory) -> None:
-    """Load transitions from SQLite into memory."""
+def read_transitions(graph: GraphMemory) -> list[DecisionTransition] | None:
+    """Read this session's saved transitions without modifying the graph."""
     try:
         conn = graph._db_connect()
         try:
@@ -522,31 +528,32 @@ def load_transitions(graph: GraphMemory) -> None:
                 "FROM decision_transitions WHERE session_id=?",
                 (graph.session_id,),
             ).fetchall()
-            graph._transitions = [
-                DecisionTransition(
-                    id=r[0], session_id=r[1],
-                    from_decision_id=r[2], to_decision_id=r[3],
-                    from_label=r[4], to_label=r[5],
-                    trigger=r[6], reason=r[7], evidence=r[8],
-                    confidence_delta=r[9], timestamp=r[10],
-                )
-                for r in rows
-            ]
         finally:
             conn.close()
+        return [
+            DecisionTransition(
+                id=r[0], session_id=r[1],
+                from_decision_id=r[2], to_decision_id=r[3],
+                from_label=r[4], to_label=r[5],
+                trigger=r[6], reason=r[7], evidence=r[8],
+                confidence_delta=r[9], timestamp=r[10],
+            )
+            for r in rows
+        ]
     except Exception as e:
-        # Distinguish the benign first-run case (table not created yet,
-        # debug) from real failures such as corruption or schema
-        # mismatch, which must be visible at default log levels.
-        if "no such table" in str(e).lower():
-            logger.debug(f"Transition load skipped (first run, table not "
-                         f"created yet): {e}")
-        else:
-            logger.warning(f"Transition load FAILED for session "
-                           f"{graph.session_id} — decision supersession "
-                           f"history unavailable this session: "
-                           f"{type(e).__name__}: {e}")
-        graph._transitions = []
+        if isinstance(e, sqlite3.OperationalError) and str(e).lower() == "no such table: decision_transitions":
+            logger.debug(f"Transition load skipped (first run, table not created yet): {e}")
+            return []
+        logger.warning(f"Transition load FAILED for session {graph.session_id}: {type(e).__name__}: {e}")
+        return None
+
+
+def load_transitions(graph: GraphMemory) -> None:
+    """Load decision history without discarding existing transitions on failure."""
+    transitions = read_transitions(graph)
+    graph._transitions_load_failed = transitions is None
+    if transitions is not None:
+        graph._transitions = transitions
 
 
 _NODE_FIELDS = tuple(f.name for f in fields(MemoryNode))
@@ -572,6 +579,29 @@ def _serialize_state(graph: GraphMemory) -> tuple[dict, dict]:
         for e in graph._edges
     }
     return nodes, edges
+
+
+def insert_new_session(graph: GraphMemory) -> None:
+    """Write an imported graph and its decision history in one transaction."""
+    nodes, edges = _serialize_state(graph)
+    sid, now = graph.session_id, time.time()
+    # Plain INSERTs protect existing sessions. Import never reconciles or
+    # overwrites a live graph, even if a generated session ID collides.
+    with closing(graph._db_connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO graph_meta (session_id, processed_hashes, schema_version, updated_at, version) "
+            "VALUES (?, '[]', ?, ?, 1)",
+            (sid, SCHEMA_VERSION, now),
+        )
+        conn.executemany(
+            "INSERT INTO graph_nodes (session_id, node_id, data_json, updated_at) VALUES (?,?,?,?)",
+            ((sid, key, data, now) for key, data in nodes.items()),
+        )
+        conn.executemany(
+            "INSERT INTO graph_edges (session_id, edge_key, data_json, updated_at) VALUES (?,?,?,?)",
+            ((sid, key, data, now) for key, data in edges.items()),
+        )
+        conn.executemany("INSERT " + _TRANSITION_INSERT, map(_transition_values, graph._transitions))
 
 
 def persist(graph: GraphMemory, force: bool = False) -> bool:

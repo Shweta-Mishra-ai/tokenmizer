@@ -38,6 +38,13 @@ from pydantic import BaseModel, Field
 from tokenmizer.api import app as app_module
 from tokenmizer.core.errors import CheckpointReadError
 from tokenmizer.core.tokenizer import count_tokens
+from tokenmizer.graph_memory.persistence import delete_session_rows, read_transitions
+from tokenmizer.graph_memory.portability import (
+    SessionImportError,
+    SessionMemory,
+    export_session_memory,
+    import_session_memory,
+)
 from tokenmizer.security.auth import verify_api_key
 from tokenmizer.security.ownership import (
     DEV_PRINCIPAL,
@@ -684,6 +691,65 @@ async def delete_session(session_id: str):
     except Exception as e:
         raise _internal_error(f"Deleting session {session_id} failed", e) from e
     return {"session_id": session_id, "deleted": removed}
+
+
+@router.get("/api/session/{session_id}/export", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
+async def export_session(session_id: str) -> SessionMemory:
+    """Export the session's live graph and decision history as JSON."""
+    async with _locked_graph(session_id) as graph:
+        if graph._load_failed:
+            raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        transitions = graph.get_transitions()
+        if graph._transitions_load_failed:
+            saved = await asyncio.to_thread(read_transitions, graph)
+            if saved is None:
+                raise HTTPException(status_code=503, detail="Session decision history could not be read.")
+            # This is an export view. A live transition may not have reached SQLite yet.
+            by_id = {transition.id: transition for transition in saved}
+            by_id.update((transition.id, transition) for transition in transitions)
+            transitions = sorted(by_id.values(), key=lambda transition: transition.timestamp, reverse=True)
+        bundle = export_session_memory(graph, transitions=transitions)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="No graph memory to export in this session.")
+    return bundle
+
+
+def _save_imported_session(bundle: SessionMemory, principal: str) -> str:
+    session_id = f"import-{uuid.uuid4().hex}"
+    graph = app_module._new_graph(session_id)
+    import_session_memory(graph, bundle)
+    # Publish the session to the caller only after the entire graph is durable.
+    try:
+        if app_module._ownership.claim(session_id, principal) != principal:
+            raise OwnershipUnavailable("Could not claim the imported session.")
+    except OwnershipUnavailable:
+        # A claim can commit before its readback fails. Attempt both
+        # cleanups independently and keep the original ownership error.
+        try:
+            delete_session_rows(graph._db_path.parent, session_id)
+        except Exception:
+            logger.exception("Could not remove graph rows for failed import %s", session_id)
+        try:
+            app_module._ownership.release(session_id, principal=principal)
+        except Exception:
+            logger.exception("Could not release ownership for failed import %s", session_id)
+        raise
+    return session_id
+
+
+@router.post("/api/sessions/import", status_code=201, dependencies=[Depends(verify_api_key), Depends(app_module._check_rate_limit)])
+async def import_session(request: Request, bundle: SessionMemory):
+    """Import a graph into a new session owned by the authenticated caller."""
+    try:
+        session_id = await asyncio.to_thread(_save_imported_session, bundle, request.state.principal)
+    except SessionImportError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    except OwnershipUnavailable as e:
+        logger.error("Session import ownership failed: %s", e)
+        raise HTTPException(status_code=503, detail="Session ownership state unavailable.") from e
+    except Exception as e:
+        raise _internal_error("Session import failed", e) from e
+    return {"session_id": session_id}
 
 
 @router.get("/api/session/{session_id}/archive", dependencies=[Depends(verify_api_key), Depends(verify_session_access), Depends(app_module._check_rate_limit)])
