@@ -1,7 +1,11 @@
 """TokenMizer CLI"""
 from __future__ import annotations
 
+import json
+import sqlite3
 import sys
+from pathlib import Path
+from typing import Annotated
 
 import typer
 from rich.console import Console
@@ -551,6 +555,54 @@ def mcp():
     from tokenmizer.mcp.server import run_stdio_server
     run_stdio_server()
 
+
+@app.command()
+def verify(
+    command: Annotated[list[str], typer.Argument(help="Executable and arguments after --")],
+    reuse: Annotated[bool, typer.Option(help="Reuse a pass if its inputs still match")] = False,
+    input_file: Annotated[list[Path] | None, typer.Option("--input", help="Additional input file")] = None,
+    store: Annotated[Path | None, typer.Option(help="Override the local verification database")] = None,
+) -> None:
+    """Run a check and record its actual outcome for the next agent session."""
+    from tokenmizer.verification import receipt_store, run_verification
+
+    try:
+        status = run_verification(
+            command, reuse=reuse, inputs=input_file or [], cwd=Path.cwd(),
+            store=store or receipt_store(),
+        )
+    except (OSError, sqlite3.Error) as exc:
+        typer.echo(f"Verification failed: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    raise typer.Exit(status)
+
+
+@app.command("verification-context")
+def verification_context_command(
+    claude_hook: Annotated[bool, typer.Option(help="Read a Claude Code SessionStart payload")] = False,
+    store: Annotated[Path | None, typer.Option(help="Override the local verification database")] = None,
+) -> None:
+    """Load verification evidence for this workspace."""
+    from tokenmizer.verification import receipt_store, verification_context
+
+    try:
+        cwd = Path.cwd()
+        if claude_hook:
+            payload = json.load(sys.stdin)
+            if payload["hook_event_name"] != "SessionStart":
+                return
+            cwd = Path(payload["cwd"])
+        context = verification_context(cwd, store or receipt_store())
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error) as exc:
+        typer.echo(f"Could not read verification handoff: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    if context:
+        if claude_hook:
+            typer.echo(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": context,
+            }}))
+        else:
+            typer.echo(context)
 
 if __name__ == "__main__":
     app()

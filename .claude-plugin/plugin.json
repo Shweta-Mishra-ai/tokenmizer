@@ -19,10 +19,10 @@
     "mcp"
   ],
   "skills": [
-    "./skills/checkpoint",
-    "./skills/resume",
-    "./skills/analyze",
-    "./skills/stats"
+    "./.claude-plugin/skills/checkpoint",
+    "./.claude-plugin/skills/resume",
+    "./.claude-plugin/skills/analyze",
+    "./.claude-plugin/skills/stats"
   ],
   "mcpServers": {
     "tokenmizer": {

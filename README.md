@@ -226,6 +226,10 @@ data model, and the decision lifecycle.
 
 ## What a resume looks like
 
+[See a real restart handoff](https://github.com/Shweta-Mishra-ai/tokenmizer/blob/main/docs/verification-handoffs.md#live-restart-example)
+that recovers the blocked check, carries forward the compile pass, and
+clears the blocker after the retry succeeds.
+
 ```
 Goal: FastAPI authentication service with JWT and PostgreSQL
 Working on: refresh token rotation in api/auth.py | rate limiting using slowapi

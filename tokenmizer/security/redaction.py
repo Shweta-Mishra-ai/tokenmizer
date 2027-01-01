@@ -192,6 +192,20 @@ def _value_sub(m: re.Match) -> str:
 _SECRET_KEY_NAME = re.compile(r"^" + _SECRET_WORD + r"$", re.IGNORECASE)
 
 
+def command_secret_values(argv: list[str]) -> tuple[str, ...]:
+    """Find values supplied through secret-named long options."""
+    values = set()
+    for index, argument in enumerate(argv):
+        flag, equals, value = argument.partition("=")
+        if not flag.startswith("--") or not _SECRET_KEY_NAME.fullmatch(flag[2:]):
+            continue
+        if not equals and index + 1 < len(argv) and not argv[index + 1].startswith("--"):
+            value = argv[index + 1]
+        if value:
+            values.add(value)
+    return tuple(sorted(values, key=lambda value: (-len(value), value)))
+
+
 def _scrub(text: str) -> str:
     if _config["secrets"]:
         text = _PEM.sub("[REDACTED PRIVATE KEY]", text)
