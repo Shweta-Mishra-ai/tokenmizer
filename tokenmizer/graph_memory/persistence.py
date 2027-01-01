@@ -516,9 +516,8 @@ def get_transitions(graph: GraphMemory) -> list[DecisionTransition]:
     return sorted(graph._transitions, key=lambda t: t.timestamp, reverse=True)
 
 
-def load_transitions(graph: GraphMemory) -> None:
-    """Load transitions from SQLite into memory."""
-    graph._transitions_load_failed = False
+def read_transitions(graph: GraphMemory) -> list[DecisionTransition] | None:
+    """Read this session's saved transitions without modifying the graph."""
     try:
         conn = graph._db_connect()
         try:
@@ -529,32 +528,32 @@ def load_transitions(graph: GraphMemory) -> None:
                 "FROM decision_transitions WHERE session_id=?",
                 (graph.session_id,),
             ).fetchall()
-            graph._transitions = [
-                DecisionTransition(
-                    id=r[0], session_id=r[1],
-                    from_decision_id=r[2], to_decision_id=r[3],
-                    from_label=r[4], to_label=r[5],
-                    trigger=r[6], reason=r[7], evidence=r[8],
-                    confidence_delta=r[9], timestamp=r[10],
-                )
-                for r in rows
-            ]
         finally:
             conn.close()
+        return [
+            DecisionTransition(
+                id=r[0], session_id=r[1],
+                from_decision_id=r[2], to_decision_id=r[3],
+                from_label=r[4], to_label=r[5],
+                trigger=r[6], reason=r[7], evidence=r[8],
+                confidence_delta=r[9], timestamp=r[10],
+            )
+            for r in rows
+        ]
     except Exception as e:
-        # Distinguish the benign first-run case (table not created yet,
-        # debug) from real failures such as corruption or schema
-        # mismatch, which must be visible at default log levels.
         if isinstance(e, sqlite3.OperationalError) and str(e).lower() == "no such table: decision_transitions":
-            logger.debug(f"Transition load skipped (first run, table not "
-                         f"created yet): {e}")
-        else:
-            graph._transitions_load_failed = True
-            logger.warning(f"Transition load FAILED for session "
-                           f"{graph.session_id} — decision supersession "
-                           f"history unavailable this session: "
-                           f"{type(e).__name__}: {e}")
-        graph._transitions = []
+            logger.debug(f"Transition load skipped (first run, table not created yet): {e}")
+            return []
+        logger.warning(f"Transition load FAILED for session {graph.session_id}: {type(e).__name__}: {e}")
+        return None
+
+
+def load_transitions(graph: GraphMemory) -> None:
+    """Load decision history without discarding existing transitions on failure."""
+    transitions = read_transitions(graph)
+    graph._transitions_load_failed = transitions is None
+    if transitions is not None:
+        graph._transitions = transitions
 
 
 _NODE_FIELDS = tuple(f.name for f in fields(MemoryNode))

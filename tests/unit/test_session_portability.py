@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -149,7 +149,7 @@ def test_import_rejects_fields_flagged_by_memory_safety_check(client, source, mo
     assert [row["session_id"] for row in client.get("/api/sessions", headers=_OWNER).json()["sessions"]] == [_SOURCE]
 
 
-def test_export_returns_unavailable_until_decision_history_can_be_read(client, source, monkeypatch):
+def test_export_retries_without_overwriting_live_history(client, source, monkeypatch):
     _, transition = source
     connect = GraphMemory._db_connect
     fail = True
@@ -169,16 +169,86 @@ def test_export_returns_unavailable_until_decision_history_can_be_read(client, s
     url = f"/api/session/{_SOURCE}/export"
     response = client.get(url, headers=_OWNER)
     assert response.status_code == 503, response.text
+
+    cached = app_module._graph_cache[_SOURCE]
+    live = replace(transition, id="live-only", reason="Newly recorded in memory")
+    cached._transitions.append(live)
+    response = client.get(url, headers=_OWNER)
+    assert response.status_code == 503, response.text
     assert response.json()["detail"] == "Session decision history could not be read."
+    assert cached.get_transitions() == [live]
+    assert cached._transitions_load_failed
+
     fail = False
     response = client.get(url, headers=_OWNER)
     assert response.status_code == 200, response.text
-    assert response.json()["transitions"][0]["id"] == transition.id
+    assert {t["id"] for t in response.json()["transitions"]} == {transition.id, live.id}
+    assert cached.get_transitions() == [live]
+    assert cached._transitions_load_failed
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("from_label", "x" * 121), ("to_label", "x" * 121), ("trigger", "x" * 301),
+    ("reason", "x" * 301), ("evidence", "x" * 301), ("timestamp", 10**12),
+    ("timestamp", -1), ("confidence_delta", 1.01),
+])
+def test_import_rejects_invalid_transition_values(client, source, field, value):
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    bundle["transitions"][0][field] = value
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 422, response.text
+    assert [row["session_id"] for row in client.get("/api/sessions", headers=_OWNER).json()["sessions"]] == [_SOURCE]
+
+
+def test_import_rejects_excess_transitions(client, source):
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    original, = bundle["transitions"]
+    bundle["transitions"] = [{**original, "id": f"transition-{i}"} for i in range(2001)]
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 422, response.text
+    assert "transition limit" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("field", ["from_decision_id", "to_decision_id"])
+def test_import_rejects_transition_referencing_a_non_decision(client, source, field):
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    bundle["transitions"][0][field] = next(n["id"] for n in bundle["nodes"] if n["type"] == "task")
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 422, response.text
+    assert "decision" in response.json()["detail"]
+
+
+def test_import_rejects_out_of_range_edge_weight(client, source):
+    bundle = client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json()
+    bundle["edges"][0]["weight"] = 1.01
+    response = client.post(_IMPORT, json=bundle, headers=_OWNER)
+    assert response.status_code == 422, response.text
+
+
+def test_portability_validator_rejects_invalid_unicode_directly(client, source):
+    from tokenmizer.graph_memory.portability import (
+        SessionImportError,
+        SessionMemory,
+        _validate_import,
+    )
+
+    bundle = SessionMemory.model_validate(client.get(f"/api/session/{_SOURCE}/export", headers=_OWNER).json())
+    bundle.nodes[0].summary = chr(0xD800)
+    with pytest.raises(SessionImportError, match="invalid Unicode"):
+        _validate_import(bundle, 500)
+
+
+def test_release_for_failed_import_leaves_another_owner(tmp_path):
+    ownership = OwnershipStore(str(tmp_path))
+    assert ownership.claim("session", "existing-owner") == "existing-owner"
+    assert ownership.release("session", principal="failed-import-owner") == 0
+    assert ownership.owner_of("session") == "existing-owner"
 
 
 @pytest.mark.parametrize(("field", "value"), [
     ("label", "x" * 121), ("summary", "x" * 301), ("confidence", -0.01), ("importance", 1.01),
-    ("summary", "\ud800"),
+    ("summary", "\ud800"), ("created_at", -1), ("updated_at", 10**12), ("valid_from", 10**12),
+    ("valid_until", 10**12), ("last_decayed_at", 10**12), ("turn", -1), ("seq", 2**31),
 ])
 def test_import_validates_node_limits_and_unicode(client, source, field, value):
     import json

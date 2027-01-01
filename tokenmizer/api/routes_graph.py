@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field
 
 from tokenmizer.api import app as app_module
 from tokenmizer.core.tokenizer import count_tokens
-from tokenmizer.graph_memory.persistence import delete_session_rows
+from tokenmizer.graph_memory.persistence import delete_session_rows, read_transitions
 from tokenmizer.graph_memory.portability import (
     SessionImportError,
     SessionMemory,
@@ -689,11 +689,16 @@ async def export_session(session_id: str) -> SessionMemory:
     async with _locked_graph(session_id) as graph:
         if graph._load_failed:
             raise HTTPException(status_code=503, detail="Session memory could not be read.")
+        transitions = graph.get_transitions()
         if graph._transitions_load_failed:
-            await asyncio.to_thread(graph._load_transitions)
-            if graph._transitions_load_failed:
+            saved = await asyncio.to_thread(read_transitions, graph)
+            if saved is None:
                 raise HTTPException(status_code=503, detail="Session decision history could not be read.")
-        bundle = export_session_memory(graph)
+            # This is an export view. A live transition may not have reached SQLite yet.
+            by_id = {transition.id: transition for transition in saved}
+            by_id.update((transition.id, transition) for transition in transitions)
+            transitions = sorted(by_id.values(), key=lambda transition: transition.timestamp, reverse=True)
+        bundle = export_session_memory(graph, transitions=transitions)
     if bundle is None:
         raise HTTPException(status_code=404, detail="No graph memory to export in this session.")
     return bundle

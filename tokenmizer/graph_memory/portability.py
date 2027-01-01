@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 import uuid
 from dataclasses import fields, replace
 from math import isfinite
@@ -15,6 +16,10 @@ from tokenmizer.security.redaction import redact
 
 if TYPE_CHECKING:
     from tokenmizer.graph_memory.graph import GraphMemory
+
+
+_MAX_TRANSITIONS = 2_000
+_MAX_SEQUENCE = 2**31 - 1
 
 
 class SessionImportError(ValueError):
@@ -61,11 +66,15 @@ def _redacted_transition(transition: DecisionTransition) -> DecisionTransition:
     )
 
 
-def export_session_memory(graph: GraphMemory) -> SessionMemory | None:
+def export_session_memory(
+    graph: GraphMemory, *, transitions: list[DecisionTransition] | None = None,
+) -> SessionMemory | None:
     nodes = [_redacted_node(node) for node in graph._nodes.values() if not node._evicted]
     if not nodes:
         return None
     node_ids = {node.id for node in nodes}
+    if transitions is None:
+        transitions = graph.get_transitions()
     return SessionMemory(
         version=1,
         nodes=nodes,
@@ -73,7 +82,7 @@ def export_session_memory(graph: GraphMemory) -> SessionMemory | None:
             replace(edge) for edge in graph._edges
             if edge.source_id in node_ids and edge.target_id in node_ids
         ],
-        transitions=[_redacted_transition(t) for t in graph.get_transitions()],
+        transitions=[_redacted_transition(t) for t in transitions],
     )
 
 
@@ -82,6 +91,8 @@ def _validate_import(bundle: SessionMemory, max_nodes: int) -> None:
     # a graph above that target while capping untrusted imports.
     if len(bundle.nodes) > 2 * max_nodes:
         raise SessionImportError("Session memory exceeds the configured import node limit.")
+    if len(bundle.transitions) > _MAX_TRANSITIONS:
+        raise SessionImportError(f"Session memory exceeds the import transition limit of {_MAX_TRANSITIONS}.")
 
     for group in (bundle.nodes, bundle.edges, bundle.transitions):
         for item in group:
@@ -95,7 +106,15 @@ def _validate_import(bundle: SessionMemory, max_nodes: int) -> None:
                 elif isinstance(value, float) and not isfinite(value):
                     raise SessionImportError("Session memory contains a non-finite number.")
 
+    now = time.time()
+    node_types = {node.id: node.type for node in bundle.nodes}
     for node in bundle.nodes:
+        if not all(0 <= stamp <= now for stamp in (
+            node.created_at, node.updated_at, node.valid_from, node.valid_until, node.last_decayed_at,
+        )):
+            raise SessionImportError("Node timestamps must be nonnegative and cannot be in the future.")
+        if not (0 <= node.turn <= _MAX_SEQUENCE and 0 <= node.seq <= _MAX_SEQUENCE):
+            raise SessionImportError(f"Node turn and seq must be between 0 and {_MAX_SEQUENCE}.")
         if not node.label.strip() or len(node.label) > 120 or len(node.summary) > 300:
             raise SessionImportError("Node labels must have 1–120 characters and summaries at most 300.")
         if not (0 <= node.importance <= 1 and 0 <= node.confidence <= 1):
@@ -103,10 +122,23 @@ def _validate_import(bundle: SessionMemory, max_nodes: int) -> None:
         if is_injection_text(node.label) or is_injection_text(node.summary):
             raise SessionImportError("Session memory contains text rejected by the memory safety check.")
 
+    if any(not 0 <= edge.weight <= 1 for edge in bundle.edges):
+        raise SessionImportError("Edge weights must be between 0 and 1.")
+
     for transition in bundle.transitions:
-        if any(is_injection_text(text) for text in (
-            transition.from_label, transition.to_label, transition.trigger, transition.reason, transition.evidence,
-        )):
+        if not 0 <= transition.timestamp <= now:
+            raise SessionImportError("Transition timestamps must be nonnegative and cannot be in the future.")
+        if not -1 <= transition.confidence_delta <= 1:
+            raise SessionImportError("Transition confidence changes must be between -1 and 1.")
+        # An absent endpoint may be a pruned decision. Present endpoints must be decisions.
+        if any(node_types.get(node_id, NodeType.DECISION) != NodeType.DECISION
+               for node_id in (transition.from_decision_id, transition.to_decision_id)):
+            raise SessionImportError("A transition endpoint in the export must be a decision node.")
+        labels = (transition.from_label, transition.to_label)
+        details = (transition.trigger, transition.reason, transition.evidence)
+        if any(len(text) > 120 for text in labels) or any(len(text) > 300 for text in details):
+            raise SessionImportError("Transition labels can have up to 120 characters and details up to 300.")
+        if any(is_injection_text(text) for text in (*labels, *details)):
             raise SessionImportError("Session memory contains text rejected by the memory safety check.")
 
 
