@@ -275,6 +275,26 @@ class TestReasoningViews:
         assert [path["end_id"] for path in result["paths"]] == [indirect]
         assert impact(graph, "pruned.py", depth=2)["matches"] == []
 
+    def test_impact_caps_broad_two_hop_queries(self, graph, monkeypatch):
+        monkeypatch.setattr("tokenmizer.graph_memory.reasoning._semantic_matches", lambda *_: [])
+        hub = graph.add_node(NodeType.TASK, "Shared dependency", NodeStatus.PENDING)
+        for i in range(499):
+            leaf = graph.add_node(NodeType.FILE, f"src/file_{i}.py", NodeStatus.COMPLETED)
+            graph.add_edge(leaf, hub, EdgeType.DEPENDS_ON)
+
+        result = impact(graph, "file", depth=2)
+        assert result.get("truncated") is True, (
+            f"returned {len(result['matches'])} matches and {len(result['paths'])} paths"
+        )
+        assert len(result["matches"]) == 50
+        assert len(result["paths"]) == 200
+        assert all(path["via_id"] == hub for path in result["paths"])
+
+        direct = impact(graph, "Shared dependency")
+        assert direct.get("truncated") is True
+        assert len(direct["matches"]) == 1
+        assert len(direct["connections"]) == 200
+
     def test_decision_history_groups_by_topic(self, story_graph):
         hist = decision_history(story_graph)
         assert "database" in hist
@@ -307,6 +327,9 @@ class TestReasoningViews:
         assert set(flagged["ids"]) == {id1, id2}
         assert flagged["suggestion"]["newer_id"] == id2
         assert graph._nodes[id1].status == graph._nodes[id2].status == NodeStatus.COMPLETED
+        graph._nodes[id2].valid_from = 10**12
+        assert "suggestion" not in next(i for i in consistency_check(graph) if i["kind"] == "active_contradiction")
+        graph._nodes[id2].valid_from = 20
         graph._nodes[id1].valid_from = graph._nodes[id2].valid_from
         assert "suggestion" not in next(i for i in consistency_check(graph) if i["kind"] == "active_contradiction")
 
@@ -407,11 +430,44 @@ class TestReasoningEndpoints:
         response = client.get(f"/api/graph/unavailable-reasoning/{view}")
         assert response.status_code == 503, response.text
 
-    def test_reasoning_history_read_failure_is_unavailable(self, client, tmp_path, monkeypatch):
+    def test_reasoning_retries_failed_history_read(self, client, tmp_path, monkeypatch):
+        import sqlite3
+
+        from tokenmizer.graph_memory import persistence
+
         graph = self._seed("unavailable-reasoning-history", tmp_path)
+        recorded = graph.get_transitions()
+        assert recorded
+        graph._transitions = []
+        if not hasattr(graph, "_transitions_load_failed"):
+            # The portability PR adds the read-failure flag. Model its contract on older main.
+            original_load = persistence.load_transitions
+
+            def load_with_failure_flag(instance):
+                original_load(instance)
+                instance._transitions_load_failed = blocked
+
+            monkeypatch.setattr(persistence, "load_transitions", load_with_failure_flag)
         monkeypatch.setattr(graph, "_transitions_load_failed", True, raising=False)
-        response = client.get("/api/graph/unavailable-reasoning-history/reasoning")
-        assert response.status_code == 503, response.text
+        original_connect = GraphMemory._db_connect
+        blocked = True
+
+        def connect(instance):
+            if blocked:
+                raise sqlite3.OperationalError("database is locked")
+            return original_connect(instance)
+
+        monkeypatch.setattr(GraphMemory, "_db_connect", connect)
+        route = "/api/graph/unavailable-reasoning-history/reasoning"
+        failed = client.get(route)
+        assert failed.status_code == 503, failed.text
+        assert graph._transitions_load_failed
+        blocked = False
+
+        recovered = client.get(route)
+        assert recovered.status_code == 200, recovered.text
+        assert not graph._transitions_load_failed
+        assert graph.get_transitions() == recorded
 
     def test_impact_checks_ownership_and_passes_a_stable_snapshot(self, client, tmp_path, monkeypatch):
         import asyncio

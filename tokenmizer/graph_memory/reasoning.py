@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from collections.abc import Iterator
+from itertools import islice
 from typing import TYPE_CHECKING
 
 from tokenmizer.graph_memory.decision_tracker import classify_topics
@@ -80,6 +82,9 @@ def _transition_brief(t: DecisionTransition) -> dict:
 # unrelated pairs well under 0.4.
 _SEMANTIC_RECALL_THRESHOLD = 0.55
 _SEMANTIC_RECALL_LIMIT = 5
+_IMPACT_MAX_MATCHES = 50
+_IMPACT_MAX_CONNECTIONS = 200
+_IMPACT_MAX_PATHS = 200
 
 
 def _semantic_matches(query: str, candidates: list[MemoryNode]) -> list[MemoryNode]:
@@ -199,6 +204,27 @@ def impact(graph: GraphMemory, query: str, *, depth: int = 1) -> dict:
     return impact_from_state(graph._nodes, graph._edges, query, depth=depth)
 
 
+def _two_hop_paths(
+    matched: list[MemoryNode],
+    nodes: dict[str, MemoryNode],
+    adjacent: dict[str, list[tuple[str, MemoryEdge]]],
+) -> Iterator[dict]:
+    for node in matched:
+        neighbors = adjacent[node.id]
+        reached = {node.id, *(neighbor_id for neighbor_id, _ in neighbors)}
+        if len(reached) == len(nodes):
+            continue
+        for via_id, first in neighbors:
+            for end_id, second in adjacent[via_id]:
+                if end_id in reached:
+                    continue
+                reached.add(end_id)
+                yield {
+                    "start_id": node.id, "via_id": via_id, "end_id": end_id,
+                    "hops": [_connection_brief(first, nodes), _connection_brief(second, nodes)],
+                }
+
+
 def impact_from_state(nodes: dict[str, MemoryNode], edges: list[MemoryEdge], query: str, *, depth: int) -> dict:
     """Find impact in a graph state that the caller keeps stable while this runs."""
     if depth not in (1, 2):
@@ -206,42 +232,38 @@ def impact_from_state(nodes: dict[str, MemoryNode], edges: list[MemoryEdge], que
     nodes = {node.id: node for node in nodes.values() if not node._evicted}
     q = (query or "").lower().strip()
     matched = [n for n in nodes.values() if q and q in n.label.lower()]
+    if q and len(matched) <= _IMPACT_MAX_MATCHES:
+        exact_ids = {n.id for n in matched}
+        remaining = [n for n in nodes.values() if n.id not in exact_ids]
+        matched += _semantic_matches(query, remaining)
+    truncated = len(matched) > _IMPACT_MAX_MATCHES
+    matched = matched[:_IMPACT_MAX_MATCHES]
     matched_ids = {n.id for n in matched}
-    if q:
-        remaining = [n for n in nodes.values() if n.id not in matched_ids]
-        extra = _semantic_matches(query, remaining)
-        matched += extra
-        matched_ids |= {n.id for n in extra}
 
-    connections = []
+    connections: list[dict] = []
     adjacent: dict[str, list[tuple[str, MemoryEdge]]] = defaultdict(list)
     for edge in edges:
         if edge.source_id not in nodes or edge.target_id not in nodes:
             continue
         if edge.source_id in matched_ids or edge.target_id in matched_ids:
-            connections.append(_connection_brief(edge, nodes))
+            if len(connections) < _IMPACT_MAX_CONNECTIONS:
+                connections.append(_connection_brief(edge, nodes))
+            else:
+                truncated = True
         if depth == 2 and edge.source_id != edge.target_id:
             adjacent[edge.source_id].append((edge.target_id, edge))
             adjacent[edge.target_id].append((edge.source_id, edge))
 
-    result = {"query": query, "matches": [_node_brief(n) for n in matched], "connections": connections}
+    result: dict[str, object] = {
+        "query": query, "matches": [_node_brief(n) for n in matched], "connections": connections,
+    }
     if depth == 2:
-        paths = []
-        for node in matched:
-            neighbors = adjacent[node.id]
-            reached = {node.id, *(neighbor_id for neighbor_id, _ in neighbors)}
-            if len(reached) == len(nodes):
-                continue
-            for via_id, first in neighbors:
-                for end_id, second in adjacent[via_id]:
-                    if end_id in reached:
-                        continue
-                    reached.add(end_id)
-                    paths.append({
-                        "start_id": node.id, "via_id": via_id, "end_id": end_id,
-                        "hops": [_connection_brief(first, nodes), _connection_brief(second, nodes)],
-                    })
-        result["paths"] = paths
+        # Check one extra path to distinguish a full result from a truncated one.
+        paths = list(islice(_two_hop_paths(matched, nodes, adjacent), _IMPACT_MAX_PATHS + 1))
+        truncated |= len(paths) > _IMPACT_MAX_PATHS
+        result["paths"] = paths[:_IMPACT_MAX_PATHS]
+    if truncated:
+        result["truncated"] = True
     return result
 
 
@@ -267,6 +289,7 @@ def consistency_check(graph: GraphMemory) -> list[dict]:
     anomalies (empty list = consistent). Active conflicts can include a review suggestion.
     """
     issues: list[dict] = []
+    now = time.time()
     transitions = graph.get_transitions()
     transitioned_from_ids = {t.from_decision_id for t in transitions}
 
@@ -286,7 +309,7 @@ def consistency_check(graph: GraphMemory) -> list[dict]:
                                f"{sorted(shared)}: {a.label!r} vs {b.label!r}"),
                     "ids": [a.id, b.id],
                 }
-                if a.valid_from > 0 and b.valid_from > 0 and a.valid_from != b.valid_from:
+                if 0 < a.valid_from <= now and 0 < b.valid_from <= now and a.valid_from != b.valid_from:
                     newer = a if a.valid_from > b.valid_from else b
                     issue["suggestion"] = {
                         "newer_id": newer.id,

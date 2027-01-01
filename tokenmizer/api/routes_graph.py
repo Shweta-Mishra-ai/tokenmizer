@@ -30,6 +30,7 @@ import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
+from copy import copy
 from dataclasses import replace
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -374,9 +375,16 @@ async def get_graph_reasoning(session_id: str):
     async with _locked_graph(session_id) as graph:
         if graph._load_failed:
             raise HTTPException(status_code=503, detail="Session memory could not be read.")
-        # The portability update tracks a failed transition read separately.
         if getattr(graph, "_transitions_load_failed", False):
-            raise HTTPException(status_code=503, detail="Session decision history could not be read.")
+            # Retry on a copy so a failed or cancelled read cannot clear live history.
+            retry = copy(graph)
+            await asyncio.to_thread(retry._load_transitions)
+            if getattr(retry, "_transitions_load_failed", False):
+                raise HTTPException(status_code=503, detail="Session decision history could not be read.")
+            transitions = {t.id: t for t in retry._transitions}
+            transitions.update((t.id, t) for t in graph._transitions)
+            graph._transitions = list(transitions.values())
+            vars(graph)["_transitions_load_failed"] = False
         return summarize_reasoning(graph)
 
 
